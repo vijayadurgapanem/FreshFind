@@ -7,6 +7,7 @@ import math
 import re
 from collections import Counter
 from dataclasses import dataclass, field
+from datetime import date as _date
 from typing import Iterable
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlsplit, urlunsplit
 
@@ -1333,6 +1334,156 @@ def _authority_multiplier(url: str, q_tokens: set[str]) -> float:
     return max(0.92, min(1.14, 1.0 + bonus))
 
 
+_MONTH_MAP = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7,
+    "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9, "oct": 10,
+    "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
+}
+_INLINE_ISO_DATE_RE = re.compile(r"\b((?:19|20)\d{2}-\d{2}-\d{2})\b")
+_EOL_DATE_CONTEXT_RE = re.compile(
+    r"(?:end[\s-]of[\s-]life|\beol\b|support\s+(?:ends?|ended|until)|security\s+(?:support|fixes|updates)\s+until|expir(?:es|ed|ation)|deprecated\s+(?:on|since)|sunset(?:s|ted)?|retires?|retired\s+on|discontinued\s+on|until)\s*[:\-]?\s*(?:on\s+)?$",
+    re.IGNORECASE,
+)
+_INLINE_PREFIXED_VER_RE = re.compile(
+    r"\b(?:(?:version|release|released|ver\.?|go|python|sqlite|ruby|django|node(?:\.js)?|rust|postgres(?:ql)?|series|lts|tag)\s*:?\s*v?|v)"
+    r"(\d{1,2})\.(\d{1,3})(?:\.(\d{1,3}))?\b",
+    re.IGNORECASE,
+)
+_INLINE_SEMVER3_RE = re.compile(
+    r"(?<![$\d.§])(\d{1,2})\.(\d{1,3})\.(\d{1,3})(?!\.\d|%|[a-zA-Z])"
+)
+_INLINE_NON_VERSION_PREFIX_RE = re.compile(
+    r"(?:section|chapter|figure|fig\.|table|rfc|clause|article|page|§)\s*$",
+    re.IGNORECASE,
+)
+_INLINE_GO_MAJOR_RE = re.compile(r"\bgo(\d{1,2})\b(?!\.\d)", re.IGNORECASE)
+_AS_OF_ISO_RE = re.compile(r"\bas\s+of\s+((?:19|20)\d{2}-\d{2}-\d{2})\b", re.IGNORECASE)
+_AS_OF_LONG_RE = re.compile(
+    r"\bas\s+of\s+([A-Za-z]+)\s+(\d{1,2}),?\s+((?:19|20)\d{2})\b",
+    re.IGNORECASE,
+)
+_PREV_RELEASE_RE = re.compile(
+    r"\b(?:previous\s+to\s+(?:the\s+)?(?:newest|latest)|(?:edition|release|version|series)\s+before\s+the\s+most\s+recent|second[\s-](?:newest|latest)|penultimate\s+(?:release|version|edition))\b",
+    re.IGNORECASE,
+)
+_LATEST_RELEASE_RE = re.compile(
+    r"\b(?:newest|latest|most\s+recent)\b",
+    re.IGNORECASE,
+)
+_RELEASE_TOPIC_RE = re.compile(
+    r"\b(?:release|releases|version|versions|series|lts|changelog|release\s+log|release\s+notes|announcement|edition|proceedings|minor|stable|feature)\b",
+    re.IGNORECASE,
+)
+_PROMO_STUB_RE = re.compile(
+    r"\b(?:from\s+the\s+archive|understanding\s+your\s+homework|\d+%\s+off\s+your|subscribe\s+now\s+to\s+read\s+more|sign\s+up\s+to\s+(?:see|read)\s+more|key\s+moments\s+in\s+.{0,40}\s+history:\s+photos|share\s+this\s+(?:article|post)|back\s+to\s+top)\b",
+    re.IGNORECASE,
+)
+_CAPTION_LINE_RE = re.compile(r"^(?:figure|caption):\s|^\[image\]\s", re.IGNORECASE)
+
+
+def _valid_iso_date(year: int, month: int, day: int) -> str | None:
+    try:
+        return _date(year, month, day).isoformat()
+    except ValueError:
+        return None
+
+
+def _parse_release_query_intent(query: str) -> tuple[str, str | None] | None:
+    """Detect explicit release-recency / as-of intent without affecting evergreen or historical queries."""
+    q = (query or "").strip()
+    if not q:
+        return None
+    as_of_date: str | None = None
+    m_iso = _AS_OF_ISO_RE.search(q)
+    if m_iso:
+        parts = m_iso.group(1).split("-")
+        as_of_date = _valid_iso_date(int(parts[0]), int(parts[1]), int(parts[2]))
+    else:
+        m_long = _AS_OF_LONG_RE.search(q)
+        if m_long:
+            month = _MONTH_MAP.get(m_long.group(1).lower())
+            if month is not None:
+                as_of_date = _valid_iso_date(int(m_long.group(3)), month, int(m_long.group(2)))
+
+    if _PREV_RELEASE_RE.search(q):
+        return "previous", as_of_date
+    if _LATEST_RELEASE_RE.search(q) and (_RELEASE_TOPIC_RE.search(q) or as_of_date is not None):
+        return "latest", as_of_date
+    if as_of_date is not None:
+        return "as_of", as_of_date
+    return None
+
+
+def _extract_inline_release_info(text: str) -> tuple[list[str], tuple[int, int, int] | None]:
+    """Extract inline non-EOL ISO release dates and contextual versions strictly from passage text."""
+    src = text or ""
+    release_dates: list[str] = []
+    for m in _INLINE_ISO_DATE_RE.finditer(src):
+        d_str = m.group(1)
+        parts = d_str.split("-")
+        if _valid_iso_date(int(parts[0]), int(parts[1]), int(parts[2])) is None:
+            continue
+        # Look only at the same line/clause immediately preceding this date
+        line_start = src.rfind("\n", 0, m.start()) + 1
+        prefix = src[max(line_start, m.start() - 45) : m.start()]
+        if _EOL_DATE_CONTEXT_RE.search(prefix):
+            continue
+        release_dates.append(d_str)
+
+    versions: list[tuple[int, int, int]] = []
+    for m in _INLINE_PREFIXED_VER_RE.finditer(src):
+        major, minor = int(m.group(1)), int(m.group(2))
+        patch = int(m.group(3)) if m.group(3) is not None else 0
+        if major == 0 and minor == 0:
+            continue
+        versions.append((major, minor, patch))
+    for m in _INLINE_SEMVER3_RE.finditer(src):
+        prefix = src[max(0, m.start() - 16) : m.start()]
+        if _INLINE_NON_VERSION_PREFIX_RE.search(prefix):
+            continue
+        major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if major == 0 and minor == 0 and patch == 0:
+            continue
+        versions.append((major, minor, patch))
+    if not versions:
+        m_go = _INLINE_GO_MAJOR_RE.search(src)
+        if m_go:
+            versions.append((int(m_go.group(1)), 0, 0))
+    best_ver = max(versions) if versions else None
+    return release_dates, best_ver
+
+
+def _is_standalone_caption(text: str) -> bool:
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    if not lines:
+        return False
+    return all(_CAPTION_LINE_RE.match(ln) for ln in lines)
+
+
+def _is_non_substantive_stub(text: str, *, is_structured: bool) -> bool:
+    if is_structured:
+        return False
+    cleaned = _clean_text(text)
+    if not cleaned:
+        return True
+    words = cleaned.split()
+    word_count = len(words)
+    # Promotional / archive card stub (short promo blurb without substantive body)
+    if word_count <= 45 and _PROMO_STUB_RE.search(cleaned):
+        return True
+    # Breadcrumb fragment with bullet/middle-dot separator and no digits
+    if " · " in cleaned and word_count <= 6 and not re.search(r"\d", cleaned):
+        return True
+    # Very short chrome/header label with no digits, no sentence ending, and no technical cues
+    if (
+        word_count <= 4
+        and not re.search(r"[\d.?!:=_/`\-]", cleaned)
+    ):
+        return True
+    return False
+
+
 def _quality_multiplier(
     p: Passage,
     q_unique: list[str],
@@ -1358,6 +1509,14 @@ def _quality_multiplier(
         mult *= 0.65
     if "thin_content" in sig_set and not is_structured:
         mult *= 0.65
+
+    # Demote standalone figure/image captions and non-substantive promo/breadcrumb stubs
+    # without penalizing concise technical docs, code blocks, table rows, or factual short answers.
+    if not is_code and not is_table and not is_chart:
+        if _is_standalone_caption(p.text):
+            mult *= 0.65
+        elif _is_non_substantive_stub(p.text, is_structured=is_structured):
+            mult *= 0.45
 
     # Passage-level keyword stuffing / unnatural repetition (skip code & table passages)
     if not is_code and not is_table and len(p_tokens) >= 24:
@@ -1426,7 +1585,8 @@ def rank_passages(
 
     idf = {t: math.log((n_docs - df[t] + 0.5) / (df[t] + 0.5) + 1.0) for t in q_unique}
 
-    ranked: list[Passage] = []
+    # Pass 1: compute base lexical/heading/version scores BEFORE any release target selection
+    scored_rows: list[tuple[Any, list[str], str | None, str | None, float, float, float, float, float, set[str]]] = []
     for p, dt, dl, (canon_key, locale) in zip(items, docs_tokens, doc_lens, mirror_info):
         tf = Counter(dt)
         bm25 = 0.0
@@ -1441,7 +1601,6 @@ def rank_passages(
         heading_lower = f"{p.title} {p.section_path}".lower()
         heading_tokens = set(tokenize(heading_lower))
 
-        # Exact phrase & bigram bonuses
         phrase_bonus = 0.0
         if len(q_norm) >= 6 and q_norm in text_lower:
             phrase_bonus += 2.5
@@ -1449,11 +1608,9 @@ def rank_passages(
             matched_bg = sum(1 for bg in q_bigrams if bg in text_lower)
             phrase_bonus += min(1.8, matched_bg * 0.45)
 
-        # Heading coverage bonus
         heading_hits = sum(1 for t in q_unique if t in heading_tokens)
         heading_bonus = (heading_hits / max(1, len(q_unique))) * 1.4
 
-        # Target/query version match bonus (and slight penalty for explicit stale mismatch)
         version_bonus = 0.0
         if q_versions:
             p_versions = {v.lower().lstrip("v") for v in VERSION_RE.findall(f"{p.section_path} {p.text}")}
@@ -1465,12 +1622,73 @@ def rank_passages(
                 version_bonus -= 0.4
 
         base_score = bm25 + phrase_bonus + heading_bonus + version_bonus
+        scored_rows.append((p, dt, canon_key, locale, bm25, phrase_bonus, heading_bonus, version_bonus, base_score, heading_tokens))
 
+    # Query-aware inline release recency / as-of analysis:
+    # - Reads ONLY passage text (never HTTP Last-Modified or page headers).
+    # - Considers ONLY passages with meaningful positive relevance (zero-relevance passages never hijack targets).
+    # - Uses full semver (major, minor, patch) for latest/as_of, and (major, minor) series for previous.
+    release_intent = _parse_release_query_intent(query)
+    inline_release_info = [_extract_inline_release_info(p.text) for p in items] if release_intent else []
+    target_version_key: tuple[int, int, int] | None = None
+    target_series_key: tuple[int, int] | None = None
+    target_release_date: str | None = None
+    as_of_cutoff: str | None = None
+    intent_mode: str | None = None
+    if release_intent is not None:
+        intent_mode, as_of_cutoff = release_intent
+        ver_best_date: dict[tuple[int, int, int], str] = {}
+        series_best_date: dict[tuple[int, int], str] = {}
+        eligible_dates: set[str] = set()
+        for idx, row in enumerate(scored_rows):
+            bm25_val, ver_bonus_val, base_val = row[4], row[7], row[8]
+            if base_val <= 0.0 or (bm25_val <= 0.0 and ver_bonus_val <= 0.0):
+                continue
+            d_list, ver_tup = inline_release_info[idx]
+            pre_dates = [d for d in d_list if as_of_cutoff is None or d <= as_of_cutoff]
+            # Skip strictly post-cutoff passages from target selection (do not skip mixed table chunks)
+            if as_of_cutoff is not None and d_list and not pre_dates:
+                continue
+            best_pre_date = max(pre_dates) if pre_dates else ""
+            if ver_tup is not None:
+                prev_vd = ver_best_date.get(ver_tup, "")
+                if best_pre_date > prev_vd or ver_tup not in ver_best_date:
+                    ver_best_date[ver_tup] = max(prev_vd, best_pre_date)
+                skey = (ver_tup[0], ver_tup[1])
+                prev_sd = series_best_date.get(skey, "")
+                if best_pre_date > prev_sd or skey not in series_best_date:
+                    series_best_date[skey] = max(prev_sd, best_pre_date)
+            for d in pre_dates:
+                eligible_dates.add(d)
+
+        if intent_mode in ("latest", "as_of") and ver_best_date:
+            all_dated = all(bool(d) for d in ver_best_date.values())
+            ordered_vers = sorted(
+                ver_best_date.items(),
+                key=(lambda kv: (kv[1], kv[0])) if all_dated else (lambda kv: (kv[0], kv[1])),
+                reverse=True,
+            )
+            target_version_key = ordered_vers[0][0]
+        elif intent_mode == "previous" and len(series_best_date) >= 2:
+            all_dated = all(bool(d) for d in series_best_date.values())
+            ordered_series = sorted(
+                series_best_date.items(),
+                key=(lambda kv: (kv[1], kv[0])) if all_dated else (lambda kv: (kv[0], kv[1])),
+                reverse=True,
+            )
+            target_series_key = ordered_series[1][0]
+        elif eligible_dates:
+            ordered_dates = sorted(eligible_dates, reverse=True)
+            if intent_mode in ("latest", "as_of"):
+                target_release_date = ordered_dates[0]
+            elif intent_mode == "previous" and len(ordered_dates) >= 2:
+                target_release_date = ordered_dates[1]
+
+    ranked: list[Passage] = []
+    for p_idx, (p, dt, canon_key, locale, bm25, phrase_bonus, heading_bonus, version_bonus, base_score, heading_tokens) in enumerate(scored_rows):
         # Skip pure noise (zero lexical match unless version matched)
         freshness_mult = 1.0
         if prefer_fresh and p.freshness is not None:
-            # Promote fresh current docs and clearly demote outdated/deprecated ones
-            # unless the query explicitly asks for an older version.
             freshness_mult = 0.72 + 0.50 * p.freshness.freshness_score
             if p.freshness.is_likely_outdated and not q_versions:
                 freshness_mult *= 0.55
@@ -1491,8 +1709,33 @@ def rank_passages(
             page_q_signals = quality_signals_by_url.get(p.url) or quality_signals_by_url.get(_dedup_url_key(p.url))
         quality_mult = _quality_multiplier(p, q_unique, dt, page_q_signals) if base_score > 0 else 1.0
 
-        total_mult = freshness_mult * role_mult * authority_mult * mirror_mult * quality_mult
-        final_score = round(base_score * total_mult, 4) if base_score > 0 else round(base_score, 4)
+        # Query-aware inline release recency / as-of adjustment (only for explicit release/as-of queries)
+        release_bonus = 0.0
+        release_mult = 1.0
+        if release_intent is not None and base_score > 0 and (bm25 > 0.0 or version_bonus > 0.0):
+            d_list, p_ver = inline_release_info[p_idx]
+            has_post_cutoff = as_of_cutoff is not None and any(d > as_of_cutoff for d in d_list)
+            has_pre_cutoff = as_of_cutoff is not None and any(d <= as_of_cutoff for d in d_list)
+            # Only penalize post-cutoff when ALL release dates in the passage are after the cutoff
+            # (ambiguous mixed-date table chunks are never penalized as a whole).
+            if has_post_cutoff and not has_pre_cutoff:
+                release_mult = 0.25
+                release_bonus = -2.5
+            elif target_version_key is not None and p_ver is not None:
+                if p_ver == target_version_key and not has_post_cutoff:
+                    release_bonus = 4.0
+            elif target_series_key is not None and p_ver is not None:
+                if (p_ver[0], p_ver[1]) == target_series_key and not (has_post_cutoff and not has_pre_cutoff):
+                    release_bonus = 4.0
+            elif target_release_date is not None and d_list:
+                if target_release_date in d_list and not (has_post_cutoff and not has_pre_cutoff):
+                    release_bonus = 4.0
+
+        total_mult = freshness_mult * role_mult * authority_mult * mirror_mult * quality_mult * release_mult
+        if base_score > 0:
+            final_score = round(max(0.0, (base_score + release_bonus) * total_mult), 4)
+        else:
+            final_score = round(base_score, 4)
 
         ranked.append(
             p.model_copy(

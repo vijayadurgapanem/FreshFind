@@ -255,3 +255,110 @@ def test_real_world_bugs_major_url_version_and_section_normalization():
     d_py = extract_document("https://docs.python.org/3.13/library/http.client.html", py313)
     f_py = analyze_freshness(url=d_py.url, title=d_py.title, html=py313, clean_text=d_py.full_text)
     assert f_py.primary_version is not None and f_py.primary_version.startswith("3.13")
+
+
+def test_freshness_does_not_flag_current_release_history_or_encyclopedia_mentions():
+    # 1. Current release-history page mentioning an older end-of-life release
+    release_html = """
+    <html>
+      <head>
+        <title>Django Release Status</title>
+        <meta property="article:modified_time" content="2026-12-02T00:00:00Z">
+      </head>
+      <body><main>
+        <h1>Django Release Status</h1>
+        <p>Django 5.2 is the current LTS release and receives active security updates.</p>
+        <p>Django 4.2 reached end-of-life in April 2026 and is no longer maintained. Earlier releases were superseded by 5.2.</p>
+      </main></body>
+    </html>
+    """
+    doc_rel = extract_document("https://example.com/releases/django", release_html)
+    info_rel = analyze_freshness(
+        url="https://example.com/releases/django",
+        title=doc_rel.title,
+        html=release_html,
+        clean_text=doc_rel.full_text,
+        reference_date="2026-12-26T00:00:00Z",
+    )
+    assert info_rel.is_likely_outdated is False
+    assert info_rel.deprecation_signals == []
+    assert info_rel.freshness_score >= 0.90
+
+    # 2. Encyclopedia article mentioning a superseded historical source
+    wiki_html = """
+    <html>
+      <head>
+        <title>History of Harvard University</title>
+        <meta property="article:modified_time" content="2026-12-10T00:00:00Z">
+      </head>
+      <body><main>
+        <h1>History of Harvard University</h1>
+        <p>Harvard University was founded in 1636 in Cambridge, Massachusetts.</p>
+        <p>The 1650 charter was later amended, and several early bylaws were superseded by modern statutes.</p>
+        <p>A 19th-century catalog edition is no longer updated and was replaced by digital archives.</p>
+      </main></body>
+    </html>
+    """
+    doc_wiki = extract_document("https://example.com/wiki/Harvard_History", wiki_html)
+    info_wiki = analyze_freshness(
+        url="https://example.com/wiki/Harvard_History",
+        title=doc_wiki.title,
+        html=wiki_html,
+        clean_text=doc_wiki.full_text,
+        reference_date="2026-12-26T00:00:00Z",
+    )
+    assert info_wiki.is_likely_outdated is False
+    assert info_wiki.deprecation_signals == []
+    assert info_wiki.freshness_score >= 0.90
+
+
+def test_freshness_still_flags_genuinely_deprecated_and_discontinued_pages():
+    # 1. Genuinely deprecated product page (explicit notice even with recent modified date)
+    deprecated_html = """
+    <html>
+      <head>
+        <title>FooSDK Reference</title>
+        <meta property="article:modified_time" content="2026-12-20T00:00:00Z">
+      </head>
+      <body>
+        <aside>Notice: This product is deprecated and superseded by FooSDK Next.</aside>
+        <main><h1>FooSDK Reference</h1><p>API usage details.</p></main>
+      </body>
+    </html>
+    """
+    doc_dep = extract_document("https://example.com/foosdk", deprecated_html)
+    info_dep = analyze_freshness(
+        url="https://example.com/foosdk",
+        title=doc_dep.title,
+        html=deprecated_html,
+        clean_text=doc_dep.full_text,
+        reference_date="2026-12-26T00:00:00Z",
+    )
+    assert info_dep.is_likely_outdated is True
+    assert "deprecated page" in info_dep.deprecation_signals
+    assert info_dep.freshness_score <= 0.25
+
+    # 2. Genuinely discontinued project page (self-referential statement in body without banner)
+    discontinued_html = """
+    <html>
+      <head>
+        <title>WidgetCLI</title>
+        <meta property="article:modified_time" content="2026-12-15T00:00:00Z">
+      </head>
+      <body><main>
+        <h1>WidgetCLI</h1>
+        <p>This project has been discontinued and this project is no longer maintained.</p>
+      </main></body>
+    </html>
+    """
+    doc_disc = extract_document("https://example.com/widgetcli", discontinued_html)
+    info_disc = analyze_freshness(
+        url="https://example.com/widgetcli",
+        title=doc_disc.title,
+        html=discontinued_html,
+        clean_text=doc_disc.full_text,
+        reference_date="2026-12-26T00:00:00Z",
+    )
+    assert info_disc.is_likely_outdated is True
+    assert any(s in info_disc.deprecation_signals for s in ("deprecated page", "no longer maintained"))
+    assert info_disc.freshness_score <= 0.25

@@ -42,18 +42,64 @@ MONTH_MAP = {
     "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
 }
 
-DEPRECATION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("deprecated page", re.compile(r"\b(?:this (?:page|guide|doc(?:umentation)?|api|version|sdk|library|project|spec(?:ification)?) is deprecated|deprecated (?:legacy )?(?:doc(?:umentation)?|guide|api|version|release))\b", re.IGNORECASE)),
+_SELF_SUBJECT = r"this (?:page|guide|doc(?:umentation)?|api|version|release|sdk|library|package|module|project|product|service|tool|app|repo(?:sitory)?|spec(?:ification)?)"
+
+# Explicit page-level notices safe to match in title, banners, or body text.
+PAGE_LEVEL_DEPRECATION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    (
+        "deprecated page",
+        re.compile(
+            rf"\b(?:{_SELF_SUBJECT}\s+(?:is|has been)\s+(?:now\s+)?(?:deprecated|discontinued|retired)"
+            r"|deprecated\s+(?:legacy\s+)?(?:doc(?:umentation)?|guide|api|version|release|product|project))\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "end-of-life",
+        re.compile(
+            rf"\b{_SELF_SUBJECT}\s+(?:is|has reached|has hit)\s+(?:its\s+)?(?:end[\s-]of[\s-]life|\beol\b)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "no longer maintained",
+        re.compile(
+            rf"\b{_SELF_SUBJECT}\s+is\s+(?:no longer|not)\s+(?:maintained|supported|updated|active)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "archived",
+        re.compile(
+            r"\b(?:this (?:repo(?:sitory)?|page|doc(?:umentation)?|api|project|product) is archived|archived documentation|\[archived\])\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "legacy documentation",
+        re.compile(r"\b(?:legacy|outdated|obsolete)\s+(?:doc(?:umentation)?|guide|api|version|reference)\b", re.IGNORECASE),
+    ),
+    (
+        "older version notice",
+        re.compile(r"\b(?:reading|viewing|looking at)\s+(?:an?\s+)?(?:old(?:er)?|outdated|previous)\s+version\b", re.IGNORECASE),
+    ),
+]
+
+# Contextual phrases that frequently appear incidentally in release tables or historical prose.
+# Only treated as page-level deprecation when present in title or dedicated banner/alert elements.
+CONTEXTUAL_DEPRECATION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("end-of-life", re.compile(r"\b(?:end[\s-]of[\s-]life|\beol\b)\b", re.IGNORECASE)),
     ("no longer maintained", re.compile(r"\bno longer (?:maintained|supported|updated|active)\b", re.IGNORECASE)),
-    ("archived", re.compile(r"\b(?:this (?:repo(?:sitory)?|page|doc(?:umentation)?|api|project) is archived|archived documentation|\[archived\])\b", re.IGNORECASE)),
-    ("legacy documentation", re.compile(r"\b(?:legacy|outdated|obsolete)\s+(?:doc(?:umentation)?|guide|api|version|reference)\b", re.IGNORECASE)),
     ("superseded", re.compile(r"\b(?:superseded by|replaced by|migrated to)\b", re.IGNORECASE)),
-    ("older version notice", re.compile(r"\b(?:reading|viewing|looking at)\s+(?:an?\s+)?(?:old(?:er)?|outdated|previous)\s+version\b", re.IGNORECASE)),
     ("do not use", re.compile(r"\bdo not use (?:this|in production|static api keys)\b", re.IGNORECASE)),
 ]
 
-TITLE_DEPRECATION_RE = re.compile(r"\b(?:deprecated|legacy|archived|obsolete|outdated|eol)\b", re.IGNORECASE)
+# Retained for backward compatibility with callers inspecting the combined pattern list.
+DEPRECATION_PATTERNS: list[tuple[str, re.Pattern[str]]] = (
+    PAGE_LEVEL_DEPRECATION_PATTERNS + CONTEXTUAL_DEPRECATION_PATTERNS
+)
+
+TITLE_DEPRECATION_RE = re.compile(r"\b(?:deprecated|legacy|archived|obsolete|outdated|eol|discontinued)\b", re.IGNORECASE)
 
 
 def parse_date_string(raw: str | None) -> datetime | None:
@@ -386,13 +432,20 @@ def analyze_freshness(
     versions = _extract_versions(url, title, None, clean_text, meta_versions=meta_versions)
     primary_version = versions[0] if versions else None
 
-    # Deprecation & staleness signals
+    # Deprecation & staleness signals:
+    # - Check explicit page-level notices across title, banners, and leading body text.
+    # - Check contextual phrases (EOL, superseded, no longer maintained, etc.) ONLY in title/banner elements
+    #   so current release histories and encyclopedia articles discussing older versions are not penalized.
     deprecation_signals: list[str] = []
     if TITLE_DEPRECATION_RE.search(title):
         deprecation_signals.append("deprecated")
-    scan_text = f"{title}\n{banner_text}\n{clean_text[:8000]}"
-    for label, pattern in DEPRECATION_PATTERNS:
-        if pattern.search(scan_text) and label not in deprecation_signals:
+    header_banner_text = f"{title}\n{banner_text}"
+    full_scan_text = f"{header_banner_text}\n{clean_text[:8000]}"
+    for label, pattern in PAGE_LEVEL_DEPRECATION_PATTERNS:
+        if pattern.search(full_scan_text) and label not in deprecation_signals:
+            deprecation_signals.append(label)
+    for label, pattern in CONTEXTUAL_DEPRECATION_PATTERNS:
+        if pattern.search(header_banner_text) and label not in deprecation_signals:
             deprecation_signals.append(label)
 
     staleness_signals: list[str] = list(deprecation_signals)

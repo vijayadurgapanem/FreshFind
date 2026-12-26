@@ -807,3 +807,402 @@ def test_extract_document_rejects_pdf_and_binary_content_types():
     normal = extract_document("https://example.org/doc", "<html><body><main><h1>Docs</h1><p>Useful guide text.</p></main></body></html>")
     assert normal.passages
     assert "Useful guide text." in normal.full_text
+
+
+def test_rank_passages_demotes_tiny_stubs_promos_and_standalone_captions():
+    from freshfind.models import Passage
+
+    # 1. Meaningful biography outranks tiny archive stub
+    bio = Passage(
+        passage_id="p_bio",
+        url="https://example.org/pei",
+        title="I. M. Pei",
+        section_path="I. M. Pei > Biography",
+        text=(
+            "I. M. Pei (April 26, 1917 – May 16, 2019) was a Chinese-American architect who designed "
+            "the Louvre Pyramid in Paris and numerous modernist museums across North America, Europe, "
+            "and Asia over a career spanning more than six decades."
+        ),
+        char_start=0,
+        char_end=220,
+        token_estimate=42,
+    )
+    stub = Passage(
+        passage_id="p_stub",
+        url="https://example.org/pei",
+        title="I. M. Pei",
+        section_path="I. M. Pei > Archive",
+        text="from the archive · Modern era",
+        char_start=222,
+        char_end=251,
+        token_estimate=6,
+    )
+    ranked_bio = rank_passages([stub, bio], "biography birth year architect louvre pyramid")
+    assert ranked_bio[0].passage_id == "p_bio"
+
+    # 2. Relevant bridge paragraph outranks unrelated promo card
+    bridge = Passage(
+        passage_id="p_bridge",
+        url="https://example.org/ggb",
+        title="Golden Gate Bridge",
+        section_path="Golden Gate Bridge > History",
+        text=(
+            "The Golden Gate Bridge opened to pedestrians on May 27, 1937, connecting San Francisco "
+            "to Marin County across the strait after four years of engineering construction."
+        ),
+        char_start=0,
+        char_end=165,
+        token_estimate=30,
+    )
+    promo = Passage(
+        passage_id="p_promo",
+        url="https://example.org/ggb",
+        title="Golden Gate Bridge",
+        section_path="Golden Gate Bridge > History",
+        text="Key Moments in the Kennedy Center's History: Photos. Subscribe now to read more archival stories.",
+        char_start=167,
+        char_end=264,
+        token_estimate=18,
+    )
+    ranked_bridge = rank_passages([promo, bridge], "golden gate bridge opening year history")
+    assert ranked_bridge[0].passage_id == "p_bridge"
+
+    # 3. Standalone Figure caption is demoted behind substantive article passage
+    caption = Passage(
+        passage_id="p_cap",
+        url="https://example.org/statue",
+        title="Statue of Liberty",
+        section_path="Statue of Liberty > National Park Service years",
+        text="Figure: Bedloe's Island in 1927, showing the statue and army buildings during early National Park Service years.",
+        char_start=0,
+        char_end=115,
+        token_estimate=20,
+    )
+    body = Passage(
+        passage_id="p_body",
+        url="https://example.org/statue",
+        title="Statue of Liberty",
+        section_path="Statue of Liberty > National Park Service years",
+        text=(
+            "The Statue of Liberty was dedicated in 1886 and later transferred to the National Park Service, "
+            "which oversees its preservation, historical exhibits, and visitor access."
+        ),
+        char_start=117,
+        char_end=285,
+        token_estimate=32,
+    )
+    ranked_statue = rank_passages([caption, body], "statue of liberty dedication year national park service")
+    assert ranked_statue[0].passage_id == "p_body"
+
+
+def test_rank_passages_does_not_penalize_concise_docs_table_rows_or_short_answers():
+    from freshfind.extract import _quality_multiplier, tokenize
+    from freshfind.models import Passage
+
+    concise_doc = Passage(
+        passage_id="p_doc",
+        url="https://docs.example.org/config",
+        title="Config",
+        section_path="Timeouts",
+        text="Default HTTP timeout is 60 seconds.",
+        char_start=0,
+        char_end=35,
+        token_estimate=7,
+    )
+    table_row = Passage(
+        passage_id="p_tbl",
+        url="https://docs.example.org/pricing",
+        title="Pricing",
+        section_path="Plans",
+        text="Plan | Price | Limit\nPro | $49 | 1000 rps",
+        char_start=0,
+        char_end=41,
+        token_estimate=12,
+    )
+    short_answer = Passage(
+        passage_id="p_ans",
+        url="https://docs.example.org/history",
+        title="Harvard",
+        section_path="Origins",
+        text="Harvard University was founded in 1636.",
+        char_start=0,
+        char_end=39,
+        token_estimate=7,
+    )
+    for p in (concise_doc, table_row, short_answer):
+        assert _quality_multiplier(p, ["timeout"], tokenize(p.text)) == 1.0
+
+
+def test_rank_passages_query_aware_inline_recency_and_as_of():
+    from freshfind.models import FreshnessInfo, Passage
+
+    # Both passages share an identical page-level HTTP Last-Modified freshness (must NOT override inline dates!)
+    shared_page_fresh = FreshnessInfo(
+        modified_at="2026-12-26T00:00:00Z",
+        freshness_score=0.98,
+        is_likely_outdated=False,
+        date_source="http:last-modified",
+    )
+
+    # 4. Newer SQLite release outranks older release for latest-release query
+    sqlite_old = Passage(
+        passage_id="sq_old",
+        url="https://www.sqlite.org/news.html",
+        title="SQLite News",
+        section_path="Releases",
+        text="2022-11-16 - Version 3.40.0. Version 3.40.0 is a new minor feature release of SQLite.",
+        char_start=0,
+        char_end=85,
+        token_estimate=20,
+        freshness=shared_page_fresh,
+    )
+    sqlite_new = Passage(
+        passage_id="sq_new",
+        url="https://www.sqlite.org/news.html",
+        title="SQLite News",
+        section_path="Releases",
+        text="2025-02-06 - Version 3.49.0. Minor patches and release improvements in SQLite.",
+        char_start=87,
+        char_end=165,
+        token_estimate=18,
+        freshness=shared_page_fresh,
+    )
+    ranked_sq = rank_passages([sqlite_old, sqlite_new], "latest SQLite 3.x minor release")
+    assert ranked_sq[0].passage_id == "sq_new"
+
+    # 5. Go 1.23 outranks Go 1 for newest-release query
+    go1 = Passage(
+        passage_id="go_1",
+        url="https://go.dev/doc/devel/release",
+        title="Go Release History",
+        section_path="Releases",
+        text="go1 (released 2012-03-28). Go 1 is a major stable release of Go that will be stable long term.",
+        char_start=0,
+        char_end=94,
+        token_estimate=24,
+        freshness=shared_page_fresh,
+    )
+    go123 = Passage(
+        passage_id="go_123",
+        url="https://go.dev/doc/devel/release",
+        title="Go Release History",
+        section_path="Releases",
+        text="go1.23.0 (released 2024-08-13). Go 1.23.0 is a major release of Go.",
+        char_start=96,
+        char_end=163,
+        token_estimate=18,
+        freshness=shared_page_fresh,
+    )
+    ranked_go = rank_passages([go1, go123], "newest Go stable release")
+    assert ranked_go[0].passage_id == "go_123"
+
+    # 6. as-of query must NOT select a release published after the cutoff date
+    go124 = Passage(
+        passage_id="go_124",
+        url="https://go.dev/doc/devel/release",
+        title="Go Release History",
+        section_path="Releases",
+        text="go1.24.0 (released 2025-02-11). Go 1.24.0 is a stable feature series release.",
+        char_start=165,
+        char_end=242,
+        token_estimate=18,
+        freshness=shared_page_fresh,
+    )
+    go125 = Passage(
+        passage_id="go_125",
+        url="https://go.dev/doc/devel/release",
+        title="Go Release History",
+        section_path="Releases",
+        text="go1.25.0 (released 2025-08-12). Go 1.25.0 is a newer stable feature series release.",
+        char_start=244,
+        char_end=327,
+        token_estimate=19,
+        freshness=shared_page_fresh,
+    )
+    ranked_asof = rank_passages(
+        [go1, go123, go124, go125],
+        "newest Go stable feature series release as of March 1 2025",
+    )
+    assert ranked_asof[0].passage_id == "go_124"
+
+    # 7. previous-to-newest query selects the second-newest eligible release (go1.23, NOT go1.24 or go1.25)
+    ranked_prev = rank_passages(
+        [go1, go123, go124, go125],
+        "previous to newest Go stable feature series release as of March 1 2025",
+    )
+    assert ranked_prev[0].passage_id == "go_123"
+
+    # 8. Ordinary historical query must NOT receive an unwanted inline recency boost
+    hist_old = Passage(
+        passage_id="h_old",
+        url="https://example.org/harvard",
+        title="Harvard Origins",
+        section_path="History",
+        text="Harvard University was founded in 1636 and issued early charters in 1650-05-31.",
+        char_start=0,
+        char_end=79,
+        token_estimate=15,
+    )
+    hist_new = Passage(
+        passage_id="h_new",
+        url="https://example.org/harvard",
+        title="Harvard Origins",
+        section_path="History",
+        text="Harvard University campus renovation notes published 2025-11-01.",
+        char_start=81,
+        char_end=145,
+        token_estimate=10,
+    )
+    ranked_hist = rank_passages([hist_old, hist_new], "harvard university year founded history")
+    assert ranked_hist[0].passage_id == "h_old"
+    from freshfind.extract import _parse_release_query_intent
+    assert _parse_release_query_intent("harvard university year founded history") is None
+
+
+def test_rank_passages_patch_versions_non_versions_relevance_isolation_dates_and_stubs():
+    from freshfind.extract import (
+        _extract_inline_release_info,
+        _parse_release_query_intent,
+        _quality_multiplier,
+        tokenize,
+    )
+    from freshfind.models import Passage
+
+    # 1. Version parsing ignores measurements, prices, percentages, and section numbers
+    assert _extract_inline_release_info("Reduced latency by 12.5 ms and costs $49.99 with 99.9% uptime. See Section 14.2.")[1] is None
+    assert _extract_inline_release_info("Go 1.23.0 reduced latency by 12.5 ms.")[1] == (1, 23, 0)
+    assert _extract_inline_release_info("SQLite 3.49.1 bugfix release")[1] == (3, 49, 1)
+    assert _extract_inline_release_info("Upgrading to v3.2.1 improves stability")[1] == (3, 2, 1)
+
+    # 2. Patch ordering: 3.49.1 outranks 3.49.0 for latest-release query
+    p_3490 = Passage(
+        passage_id="sq_3490",
+        url="https://www.sqlite.org/news.html",
+        title="SQLite News",
+        section_path="Releases",
+        text="2025-02-06 - SQLite 3.49.0 release notes and enhancements.",
+        char_start=0,
+        char_end=58,
+        token_estimate=14,
+    )
+    p_3491 = Passage(
+        passage_id="sq_3491",
+        url="https://www.sqlite.org/news.html",
+        title="SQLite News",
+        section_path="Releases",
+        text="2025-02-18 - SQLite 3.49.1 release notes and patch fixes.",
+        char_start=60,
+        char_end=117,
+        token_estimate=14,
+    )
+    ranked_patch = rank_passages([p_3490, p_3491], "latest SQLite 3.x release")
+    assert ranked_patch[0].passage_id == "sq_3491"
+    assert ranked_patch[0].score > ranked_patch[1].score
+
+    # 3. Zero-relevance passage with higher version/future date must NOT hijack target selection
+    unrelated = Passage(
+        passage_id="unrelated_hi",
+        url="https://spam.example/other",
+        title="Other Widget",
+        section_path="Other",
+        text="2026-12-01 - Version 99.0.0 released for unrelated toaster firmware.",
+        char_start=0,
+        char_end=68,
+        token_estimate=14,
+    )
+    ranked_iso = rank_passages([unrelated, p_3490, p_3491], "latest SQLite release")
+    assert ranked_iso[0].passage_id == "sq_3491"
+
+    # 4. Undated newer release must NOT lose to a dated older release
+    go_old_dated = Passage(
+        passage_id="go_123_dated",
+        url="https://go.dev/doc/devel/release",
+        title="Go Releases",
+        section_path="Releases",
+        text="Go 1.23.0 (released 2024-08-13) stable feature release.",
+        char_start=0,
+        char_end=55,
+        token_estimate=14,
+    )
+    go_new_undated = Passage(
+        passage_id="go_124_undated",
+        url="https://go.dev/doc/devel/release",
+        title="Go Releases",
+        section_path="Releases",
+        text="Go 1.24.0 stable feature release.",
+        char_start=57,
+        char_end=90,
+        token_estimate=9,
+    )
+    ranked_undated = rank_passages([go_old_dated, go_new_undated], "newest Go stable release")
+    assert ranked_undated[0].passage_id == "go_124_undated"
+
+    # 5. Support-ending / EOL dates must NOT be mistaken for release dates
+    dates_eol, ver_eol = _extract_inline_release_info("Go 1.22.0 released 2024-02-06. Support ends 2026-12-01.")
+    assert dates_eol == ["2024-02-06"]
+    assert ver_eol == (1, 22, 0)
+
+    # 6. Ambiguous mixed-date table chunk must NOT be penalized under as-of cutoff
+    mixed_tbl = Passage(
+        passage_id="tbl_mixed",
+        url="https://www.ruby-lang.org/en/downloads/releases/",
+        title="Ruby Releases",
+        section_path="Releases",
+        text="Release | Date\nRuby 3.4.0 | 2024-12-25\nRuby 3.4.2 | 2025-02-15\nRuby 3.4.5 | 2025-07-15",
+        char_start=0,
+        char_end=86,
+        token_estimate=22,
+    )
+    post_only = Passage(
+        passage_id="post_only",
+        url="https://www.ruby-lang.org/en/downloads/releases/",
+        title="Ruby Releases",
+        section_path="Releases",
+        text="Ruby 3.5.0 release announced 2025-12-25.",
+        char_start=88,
+        char_end=128,
+        token_estimate=10,
+    )
+    ranked_mixed = rank_passages([post_only, mixed_tbl], "newest Ruby release as of January 31 2025")
+    assert ranked_mixed[0].passage_id == "tbl_mixed"
+    assert ranked_mixed[0].score > 0.0
+    assert ranked_mixed[1].score < ranked_mixed[0].score
+
+    # 7. Concise technical paragraph containing "read more" is NOT demoted
+    legit_read_more = Passage(
+        passage_id="p_rm",
+        url="https://docs.example.org/auth",
+        title="OAuth Docs",
+        section_path="Auth",
+        text="OAuth2 PKCE replaces static client secrets for native apps. Read more in the token exchange reference for details.",
+        char_start=0,
+        char_end=115,
+        token_estimate=22,
+    )
+    assert _quality_multiplier(legit_read_more, ["oauth2"], tokenize(legit_read_more.text)) == 1.0
+
+    # 8. Meaningful short technical fragments lacking punctuation are NOT demoted
+    short_frag = Passage(
+        passage_id="p_frag",
+        url="https://docs.example.org/runtime",
+        title="Runtime",
+        section_path="Shutdown",
+        text="Graceful shutdown drains in-flight requests",
+        char_start=0,
+        char_end=43,
+        token_estimate=7,
+    )
+    assert _quality_multiplier(short_frag, ["shutdown"], tokenize(short_frag.text)) == 1.0
+
+    # 9. Invalid calendar date in as-of query is rejected cleanly
+    assert _parse_release_query_intent("latest release as of February 31 2025") == ("latest", None)
+
+    # 10. Ordinary historical query scores are EXACTLY identical when replacing a non-date token sequence with an ISO date
+    h1 = Passage(passage_id="h1", url="https://example.org/a", title="History", section_path="Founding", text="Founded in 1636 by colonial charter.", char_start=0, char_end=36, token_estimate=8)
+    h2_dated = Passage(passage_id="h2", url="https://example.org/b", title="History", section_path="Notes", text="Renovation notes updated 2025-11-01.", char_start=0, char_end=36, token_estimate=8)
+    h2_nodate = h2_dated.model_copy(update={"text": "Renovation notes updated note-aa-bb."})  # same BM25 token count (avgdl unchanged)
+    r_with = rank_passages([h1, h2_dated], "harvard university year founded history")
+    r_without = rank_passages([h1, h2_nodate], "harvard university year founded history")
+    by_id_with = {p.passage_id: p.score for p in r_with}
+    by_id_without = {p.passage_id: p.score for p in r_without}
+    assert by_id_with == by_id_without
