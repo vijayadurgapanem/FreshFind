@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Acme Auth Guide v1.4 (Legacy)</title>
+  <meta name="version" content="1.4.2">
+  <meta property="article:published_time" content="2022-03-14T00:00:00Z">
+  <meta property="article:modified_time" content="2022-03-14T00:00:00Z">
+  <script>window.__NAV__ = Array(200).fill("menu-item").join(",");</script>
+  <style>.banner{color:red;padding:12px;}.sidebar{width:280px;float:left;}</style>
+</head>
+<body>
+  <nav>
+    <a href="/">Home</a><a href="/docs">Docs</a><a href="/pricing">Pricing</a><a href="/blog">Blog</a>
+    <a href="/community">Community</a><a href="/status">Status</a><a href="/security">Security</a>
+    <a href="/changelog">Changelog</a><a href="/careers">Careers</a><a href="/contact">Contact</a>
+  </nav>
+  <main>
+    <h1>Acme Authentication Guide v1.4</h1>
+    <p><strong>Warning: Deprecated legacy documentation.</strong> This v1.4 guide is no longer maintained and has been superseded by v3.2. Do not use static API keys in production.</p>
+    <p>Last updated: March 14, 2022.</p>
+
+    <h2>Overview</h2>
+    <p>Acme v1.4 used long-lived static API keys passed in the X-Acme-Key query parameter. Rotating keys required regenerating credentials manually through the dashboard and redeploying every client worker process across regions.</p>
+    <p>Legacy environments relied on session cookies without Proof Key for Code Exchange (PKCE). Support for v1.4 reached end-of-life on December 31, 2024.</p>
+
+    <h2>Authentication Flow</h2>
+    <p>Clients authenticate by sending the static API key with every HTTPS request. Rate limits for v1.4 accounts are capped at 100 requests per minute per workspace.</p>
+    <p>OAuth2 PKCE is not supported in v1.4. Developers must migrate to the v3.2 OAuth2 flow.</p>
+
+    <h2>Token Lifetime</h2>
+    <p>Static tokens never expire automatically unless revoked by an administrator. The token cache stores credentials for 24 hours in local disk storage without encryption.</p>
+
+    <h2>Unrelated Migration FAQ</h2>
+    <p>Billing invoices generated prior to 2023 remain downloadable as CSV exports from the archive tab. Audit log retention on legacy tiers defaults to 7 days. Support tickets for discontinued plans are routed to community forums rather than live chat engineers.</p>
+    <p>Webhook retry schedules on the legacy platform wait 15 minutes between consecutive delivery attempts, and payloads are signed using SHA-1 HMAC headers which modern TLS gateways flag as weak cryptography.</p>
+    <p>Multi-region replication for workspace preferences runs on a nightly batch job at 02:00 UTC. Organizations operating in regulated regions should verify compliance settings before scheduling upgrades to the current cluster topology.</p>
+    <p>SDK packages published under the legacy acme-v1 namespace receive zero security patches. Package managers will emit deprecation warnings during installation and advise switching to the unified acme-sdk release channel.</p>
+  </main>
+  <footer>
+    <p>Copyright 2022 Acme Inc. All rights reserved. Privacy Terms Cookies Accessibility Legal Sitemap.</p>
+  </footer>
+</body>
+</html>

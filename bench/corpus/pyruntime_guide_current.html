@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>PyRuntime Configuration v4.1</title>
+  <meta name="version" content="4.1.0">
+  <script type="application/ld+json">
+  {"@context":"https://schema.org","@type":"TechArticle","datePublished":"2026-09-01T00:00:00Z","dateModified":"2026-12-05T16:45:00Z"}
+  </script>
+</head>
+<body>
+  <nav><a href="/">Home</a><a href="/v4.1/install">Install</a><a href="/v4.1/config">Config</a><a href="/v4.1/api">API</a></nav>
+  <main>
+    <h1>PyRuntime Configuration v4.1</h1>
+    <p>Last updated: December 5, 2026. This guide covers the current PyRuntime v4.1 release.</p>
+
+    <h2>Runtime Requirements</h2>
+    <p>PyRuntime v4.1 requires Python 3.12 or newer. Full async streaming responses are enabled by default for all HTTP endpoints.</p>
+
+    <h2>Timeouts and Retries</h2>
+    <p>The default HTTP timeout in PyRuntime v4.1 is 60 seconds. Failed idempotent requests retry up to 3 times with exponential backoff and jitter.</p>
+
+    <h2>Memory Limits</h2>
+    <p>Default worker memory limit is 256 MB per process, reduced from older releases via zero-copy streaming buffers. Graceful shutdown drains in-flight requests for 15 seconds.</p>
+
+    <h2>Observability</h2>
+    <p>Structured JSON logging is built in with trace_id correlation across async tasks. Prometheus metrics are exposed on /metrics when METRICS_ENABLED=true.</p>
+    <p>Sampling rates default to 10% for high-throughput endpoints and 100% for error responses exceeding HTTP 500.</p>
+
+    <h2>Plugin Architecture</h2>
+    <p>Extensions register entry points under pyruntime.plugins and declare explicit capability permissions in their manifest file. Plugins run inside isolated task groups with configurable execution deadlines to prevent runaway extensions from blocking core request handling.</p>
+    <p>Hot-reloading watches configuration files every 2 seconds in development mode and validates schema compatibility before swapping live settings.</p>
+  </main>
+  <footer><p>PyRuntime Foundation 2026.</p></footer>
+</body>
+</html>

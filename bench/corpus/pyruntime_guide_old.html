@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>PyRuntime Configuration v2.0</title>
+  <meta name="version" content="2.0.5">
+  <meta property="article:modified_time" content="2023-05-02T09:00:00Z">
+</head>
+<body>
+  <nav><a href="/">Home</a><a href="/v2.0">v2.0 Docs</a><a href="/v4.1">Latest</a></nav>
+  <main>
+    <h1>PyRuntime Configuration v2.0</h1>
+    <p>You are viewing an older version of this documentation. PyRuntime v2.0 is archived documentation and no longer supported.</p>
+    <p>Published: May 2, 2023.</p>
+
+    <h2>Runtime Requirements</h2>
+    <p>PyRuntime v2.0 requires Python 3.9 or newer. Async streaming responses are not supported in v2.0.</p>
+
+    <h2>Timeouts and Retries</h2>
+    <p>The default HTTP timeout in PyRuntime v2.0 is 30 seconds. Failed requests retry up to 2 times with fixed 1 second backoff.</p>
+
+    <h2>Memory Limits</h2>
+    <p>Default worker memory limit is 512 MB per process. Exceeding the limit triggers an immediate SIGTERM restart without draining active sockets.</p>
+
+    <h2>Logging Format</h2>
+    <p>Logs are written as plain text lines to stdout with ISO timestamps. Structured JSON logging requires an external formatter plugin configured in runtime.ini.</p>
+    <p>Rotation policies must be managed by the host operating system because the built-in logger does not write rotating files directly to disk.</p>
+
+    <h2>Deployment Notes</h2>
+    <p>Legacy deployments use Gunicorn sync workers behind nginx reverse proxies. Keep-alive connections default to 5 seconds and HTTP/2 upstream proxying is disabled by default.</p>
+    <p>Environment variable overrides accept uppercase keys prefixed with PYRT_V2_. Nested dictionaries must be flattened with double underscores.</p>
+  </main>
+  <footer><p>PyRuntime Archive 2023.</p></footer>
+</body>
+</html>

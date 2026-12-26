@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>SearchKit API Changelog</title>
+  <meta property="article:modified_time" content="2026-12-12T12:00:00Z">
+</head>
+<body>
+  <main>
+    <h1>SearchKit API Changelog</h1>
+    <p>Last updated: December 12, 2026.</p>
+
+    <h2>Release v2.4.0 (2026-12-12)</h2>
+    <p>Added passage-level token_budget enforcement on POST /v2/find. Added verbatim quote offsets to POST /v2/inspect responses.</p>
+    <p>Deprecated POST /v1/query has been removed in v2.4.0 and returns HTTP 410 Gone. Clients must switch to POST /v2/find.</p>
+
+    <h2>Release v2.3.0 (2026-10-03)</h2>
+    <p>Introduced snapshot drift diffing returning added, removed, and modified section paths alongside Jaccard token similarity.</p>
+
+    <h2>Release v2.2.0 (2026-07-19)</h2>
+    <p>Added domain include and exclude filters and reduced p95 extraction latency to 45 ms on standard HTML documents under 200 KB.</p>
+  </main>
+</body>
+</html>

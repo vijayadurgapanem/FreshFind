@@ -1,0 +1,12 @@
+[project]
+name = "freshfind"
+version = "0.1.0"
+description = "Lightweight agent search engine solving whole-page dumps, unsupported claims, and outdated/drifting pages."
+requires-python = ">=3.11"
+readme = "README.md"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["."]

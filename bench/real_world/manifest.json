@@ -1,0 +1,95 @@
+{
+  "dataset": "real_world_eval",
+  "retrieved_at": "2026-12-26T14:17:11.189328Z",
+  "note": "Real-world official documentation snapshots kept separate from synthetic bench/corpus.",
+  "pairs": [
+    {
+      "id": "python_asyncio_task",
+      "older_url": "https://docs.python.org/3.8/library/asyncio-task.html",
+      "newer_url": "https://docs.python.org/3.13/library/asyncio-task.html"
+    },
+    {
+      "id": "postgresql_connection_config",
+      "older_url": "https://www.postgresql.org/docs/12/runtime-config-connection.html",
+      "newer_url": "https://www.postgresql.org/docs/17/runtime-config-connection.html"
+    }
+  ],
+  "documents": [
+    {
+      "pair": "python_asyncio_task",
+      "role": "older",
+      "label": "Python 3.8 asyncio Coroutines and Tasks",
+      "url": "https://docs.python.org/3.8/library/asyncio-task.html",
+      "final_url": "https://docs.python.org/3.8/library/asyncio-task.html",
+      "file": "snapshots/python_3_8_asyncio_task.html",
+      "declared_version": "3.8",
+      "status_code": 200,
+      "content_type": "text/html",
+      "bytes": 98284,
+      "sha256": "642911fe4f1c16eb38fb98251b64175a2c37908485cc37a3d7440f6884dea8ca",
+      "retrieved_at": "2026-12-26T14:17:11.189328Z",
+      "headers": {
+        "content-type": "text/html",
+        "last-modified": "Wed, 16 Apr 2025 01:58:22 GMT",
+        "etag": "\"67ff0ebe-17fec\"",
+        "date": "Sat, 26 Dec 2026 14:16:11 GMT"
+      }
+    },
+    {
+      "pair": "python_asyncio_task",
+      "role": "newer",
+      "label": "Python 3.13 asyncio Coroutines and Tasks",
+      "url": "https://docs.python.org/3.13/library/asyncio-task.html",
+      "final_url": "https://docs.python.org/3.13/library/asyncio-task.html",
+      "file": "snapshots/python_3_13_asyncio_task.html",
+      "declared_version": "3.13",
+      "status_code": 200,
+      "content_type": "text/html",
+      "bytes": 167705,
+      "sha256": "9e47c8a06ab46b077c38da4f3b409115f1c5c9eabd0be5e14124632cb984497b",
+      "retrieved_at": "2026-12-26T14:17:11.189328Z",
+      "headers": {
+        "content-type": "text/html",
+        "last-modified": "Thu, 10 Dec 2026 16:15:46 GMT",
+        "etag": "\"6b1ad032-28f19\"",
+        "date": "Sat, 26 Dec 2026 14:16:12 GMT"
+      }
+    },
+    {
+      "pair": "postgresql_connection_config",
+      "role": "older",
+      "label": "PostgreSQL 12 Connections and Authentication",
+      "url": "https://www.postgresql.org/docs/12/runtime-config-connection.html",
+      "final_url": "https://www.postgresql.org/docs/12/runtime-config-connection.html",
+      "file": "snapshots/postgresql_12_connection_config.html",
+      "declared_version": "12",
+      "status_code": 200,
+      "content_type": "text/html; charset=utf-8",
+      "bytes": 47560,
+      "sha256": "a2cf897f2591afcae59d6957e536c8e3b606e38b9ecb8cab501902850c88c818",
+      "retrieved_at": "2026-12-26T14:17:11.189328Z",
+      "headers": {
+        "date": "Sat, 26 Dec 2026 12:22:22 GMT",
+        "content-type": "text/html; charset=utf-8"
+      }
+    },
+    {
+      "pair": "postgresql_connection_config",
+      "role": "newer",
+      "label": "PostgreSQL 17 Connections and Authentication",
+      "url": "https://www.postgresql.org/docs/17/runtime-config-connection.html",
+      "final_url": "https://www.postgresql.org/docs/17/runtime-config-connection.html",
+      "file": "snapshots/postgresql_17_connection_config.html",
+      "declared_version": "17",
+      "status_code": 200,
+      "content_type": "text/html; charset=utf-8",
+      "bytes": 56937,
+      "sha256": "d0b1f5deb6fc5515bcb0f5051c23bad7867846df5ae0ae792c12b9bc4e184774",
+      "retrieved_at": "2026-12-26T14:17:11.189328Z",
+      "headers": {
+        "date": "Sat, 26 Dec 2026 10:10:18 GMT",
+        "content-type": "text/html; charset=utf-8"
+      }
+    }
+  ]
+}

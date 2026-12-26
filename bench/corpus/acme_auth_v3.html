@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Acme Auth Guide v3.2</title>
+  <meta name="version" content="3.2.0">
+  <script type="application/ld+json">
+  {"@context":"https://schema.org","@type":"TechArticle","datePublished":"2026-08-10T00:00:00Z","dateModified":"2026-11-20T14:30:00Z","headline":"Acme Auth Guide v3.2"}
+  </script>
+</head>
+<body>
+  <nav>
+    <a href="/">Home</a><a href="/v3.2/quickstart">Quickstart</a><a href="/v3.2/auth">Auth</a>
+    <a href="/v3.2/webhooks">Webhooks</a><a href="/v3.2/sdks">SDKs</a><a href="/v3.2/limits">Limits</a>
+  </nav>
+  <main>
+    <h1>Acme Authentication Guide v3.2</h1>
+    <p>Last updated: November 20, 2026. Current production release is v3.2.0.</p>
+
+    <h2>OAuth2 PKCE Flow</h2>
+    <p>Acme v3.2 requires OAuth2 Authorization Code Flow with PKCE (S256 challenge) for all interactive clients and agents. Static query-string API keys were removed in v3.0 and are rejected with HTTP 401.</p>
+    <p>Access tokens expire after 15 minutes and are refreshed automatically using rotating refresh tokens stored in encrypted memory.</p>
+
+    <h2>Rate Limits and Quotas</h2>
+    <p>Authenticated workspaces on v3.2 receive 1200 requests per minute with burst protection up to 1500 requests per minute. Token cache TTL defaults to 60 seconds for introspection responses.</p>
+
+    <h2>Service Accounts</h2>
+    <p>Automated workloads exchange short-lived signed JWT assertions at /oauth/token. Each assertion expires within 300 seconds and must declare scoped permissions such as read:docs or write:runs.</p>
+
+    <h2>Security Hardening</h2>
+    <p>All webhook deliveries are signed with HMAC-SHA256 using rotating signing secrets. Audit logs are retained for 365 days on standard plans and exported as newline-delimited JSON.</p>
+
+    <h2>Telemetry and Diagnostics</h2>
+    <p>Every response includes an X-Acme-Request-Id header for end-to-end tracing across distributed clusters. OpenTelemetry exporters transmit latency histograms without storing bearer tokens or query parameters in span attributes.</p>
+    <p>Health probes hit /v3.2/healthz every 10 seconds to monitor upstream identity provider reachability and key rotation readiness across active availability zones.</p>
+
+    <h2>CLI Login Helpers</h2>
+    <p>The acme-cli login command launches the system browser, listens on an ephemeral loopback port, validates the state parameter, and persists the encrypted session profile under the user configuration directory with strict owner-only file permissions.</p>
+    <p>Headless CI runners can override interactive login by mounting a scoped workload identity token file referenced by the ACME_IDENTITY_FILE environment variable without hardcoding secrets into repository configs.</p>
+  </main>
+  <footer>
+    <p>Acme Docs 2026. Legal Privacy Status Support Community Twitter GitHub.</p>
+  </footer>
+</body>
+</html>

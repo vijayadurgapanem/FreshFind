@@ -1,0 +1,93 @@
+{
+  "reference_date": "2026-12-26T00:00:00Z",
+  "documents": [
+    {
+      "url": "https://docs.acme.dev/legacy/v1.4/auth",
+      "title": "Acme Auth Guide v1.4 (Legacy)",
+      "file": "acme_auth_v1.html",
+      "published_at": "2022-03-14T00:00:00Z",
+      "headers": {
+        "Last-Modified": "Mon, 14 Mar 2022 10:00:00 GMT",
+        "ETag": "\"acme-auth-v1-4\""
+      },
+      "tags": ["acme", "authentication", "oauth", "api key", "legacy", "v1.4"]
+    },
+    {
+      "url": "https://docs.acme.dev/v3.2/auth",
+      "title": "Acme Auth Guide v3.2",
+      "file": "acme_auth_v3.html",
+      "published_at": "2026-11-20T00:00:00Z",
+      "headers": {
+        "Last-Modified": "Fri, 20 Nov 2026 14:30:00 GMT",
+        "ETag": "\"acme-auth-v3-2\""
+      },
+      "tags": ["acme", "authentication", "oauth2", "pkce", "rate limit", "v3.2"]
+    },
+    {
+      "url": "https://docs.pyruntime.org/v2.0/config",
+      "title": "PyRuntime Configuration v2.0",
+      "file": "pyruntime_guide_old.html",
+      "published_at": "2023-05-02T00:00:00Z",
+      "headers": {
+        "Last-Modified": "Tue, 02 May 2023 09:00:00 GMT",
+        "ETag": "\"pyruntime-v2-0\""
+      },
+      "tags": ["pyruntime", "python", "configuration", "timeout", "v2.0"]
+    },
+    {
+      "url": "https://docs.pyruntime.org/v4.1/config",
+      "title": "PyRuntime Configuration v4.1",
+      "file": "pyruntime_guide_current.html",
+      "published_at": "2026-12-05T00:00:00Z",
+      "headers": {
+        "Last-Modified": "Sat, 05 Dec 2026 16:45:00 GMT",
+        "ETag": "\"pyruntime-v4-1\""
+      },
+      "tags": ["pyruntime", "python", "configuration", "timeout", "streaming", "v4.1"]
+    },
+    {
+      "url": "https://vectordb.io/pricing",
+      "title": "VectorDB Cloud Pricing & Limits",
+      "file": "vector_db_pricing.html",
+      "published_at": "2026-10-15T00:00:00Z",
+      "headers": {
+        "Last-Modified": "Thu, 15 Oct 2026 11:20:00 GMT",
+        "ETag": "\"vectordb-pricing-2026\""
+      },
+      "tags": ["vectordb", "pricing", "limits", "plans", "storage"]
+    },
+    {
+      "url": "https://edgecache.dev/docs/spec",
+      "title": "EdgeCache Protocol Specification v2.5",
+      "file": "edge_cache_spec.html",
+      "published_at": "2026-11-28T00:00:00Z",
+      "headers": {
+        "Last-Modified": "Sat, 28 Nov 2026 08:15:00 GMT",
+        "ETag": "\"edgecache-v2-5\""
+      },
+      "tags": ["edgecache", "ttl", "etag", "http 304", "eviction", "v2.5"]
+    },
+    {
+      "url": "https://api.searchkit.dev/changelog",
+      "title": "SearchKit API Changelog",
+      "file": "search_api_changelog.html",
+      "published_at": "2026-12-12T00:00:00Z",
+      "headers": {
+        "Last-Modified": "Sat, 12 Dec 2026 12:00:00 GMT",
+        "ETag": "\"searchkit-changelog-2026\""
+      },
+      "tags": ["searchkit", "changelog", "breaking changes", "endpoint", "v2"]
+    },
+    {
+      "url": "https://blog.example.net/pyruntime-tips-2026",
+      "title": "Quick PyRuntime Tuning Tips (Community Blog)",
+      "file": "conflicting_blog_post.html",
+      "published_at": "2026-11-01T00:00:00Z",
+      "headers": {
+        "Last-Modified": "Sun, 01 Nov 2026 15:00:00 GMT",
+        "ETag": "\"blog-pyruntime-2026\""
+      },
+      "tags": ["pyruntime", "timeout", "tuning", "blog"]
+    }
+  ]
+}

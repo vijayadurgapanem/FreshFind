@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Quick PyRuntime Tuning Tips (Community Blog)</title>
+  <meta property="article:modified_time" content="2026-11-01T15:00:00Z">
+</head>
+<body>
+  <main>
+    <h1>Quick PyRuntime Tuning Tips</h1>
+    <p>Published: November 1, 2026 by Alex Rivera.</p>
+
+    <h2>Timeout Configuration</h2>
+    <p>In my testing, the default HTTP timeout in PyRuntime v4.1 is 30 seconds, so I usually leave it unchanged for small microservices.</p>
+
+    <h2>Worker Sizing</h2>
+    <p>For 2-core laptops with limited memory, keeping concurrency capped at 4 or 5 async tasks avoids memory spikes and reduces GC pauses significantly.</p>
+  </main>
+</body>
+</html>

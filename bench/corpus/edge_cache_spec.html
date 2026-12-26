@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>EdgeCache Protocol Specification v2.5</title>
+  <meta name="version" content="2.5.1">
+  <script type="application/ld+json">
+  {"@context":"https://schema.org","@type":"TechArticle","dateModified":"2026-11-28T08:15:00Z"}
+  </script>
+</head>
+<body>
+  <main>
+    <h1>EdgeCache Protocol Specification v2.5</h1>
+    <p>Updated on November 28, 2026.</p>
+
+    <h2>Conditional Revalidation</h2>
+    <p>EdgeCache sends If-None-Match with the cached ETag and If-Modified-Since with the previous Last-Modified header. Origin servers responding with HTTP 304 save 98% of payload bandwidth.</p>
+
+    <h2>Eviction Policy</h2>
+    <p>Default eviction uses TinyLFU admission combined with LRU fallback. Maximum cached object size is 2 MB per URL and default TTL is 300 seconds.</p>
+
+    <h2>Cache Keys</h2>
+    <p>Normalized cache keys strip marketing tracking parameters such as utm_source and utm_medium while preserving functional query parameters in sorted order.</p>
+    <p>Vary headers are honored for Accept-Encoding and Accept-Language up to 4 variants per canonical URI before falling back to origin pass-through.</p>
+  </main>
+</body>
+</html>
