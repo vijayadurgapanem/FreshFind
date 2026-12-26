@@ -2660,3 +2660,195 @@ async def test_compat_inspect_caps_outline_at_200_slices(tmp_path):
             assert len(ri.json()["outline"]) <= _COMPAT_INSPECT_MAX_OUTLINE
     finally:
         engine.close()
+
+
+async def test_compat_inspect_preserves_all_table_continuation_chunks_and_open_retrieves_them(tmp_path):
+    from freshfind.main import _COMPAT_INSPECT_MAX_OUTLINE, _INSPECT_MAX_BYTES
+
+    # Build a single large HTML table under one section heading (> 1500 tokens so /find-style open() drops later chunks)
+    rows_html = []
+    for i in range(1, 95):
+        marker = "NEEDLE_ROW_Z99" if i == 90 else f"metric_{i}"
+        rows_html.append(f"<tr><td>Country_{i}</td><td>{100 + i}</td><td>{200 + i}</td><td>{marker}</td></tr>")
+    html = (
+        "<html><head><title>Big Standings</title></head><body><main>"
+        "<h1>Big Standings</h1>"
+        "<h2>Medal Table</h2>"
+        "<table><thead><tr><th>Country</th><th>Gold</th><th>Silver</th><th>Note</th></tr></thead>"
+        f"<tbody>{''.join(rows_html)}</tbody></table>"
+        "<h2>Methodology</h2>"
+        "<p>Official standings methodology explaining tie-breaking rules and verification dates.</p>"
+        "</main></body></html>"
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"Content-Type": "text/html"}, text=html)
+
+    engine = FreshFindEngine(
+        db_path=tmp_path / "table_cont.db",
+        fetcher=PageFetcher(allow_private=True, transport=httpx.MockTransport(handler)),
+        page_ttl_seconds=300.0,
+    )
+    app = create_app(engine)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            # Query matches the header/early rows of Medal Table (not the late row marker)
+            ri = await client.post(
+                "/inspect",
+                json={
+                    "contract": "agent-search/1",
+                    "url": "https://docs.example.org/medals",
+                    "query": "Medal Table Country Gold Silver",
+                    "mode": "live",
+                },
+            )
+            assert ri.status_code == 200
+            assert len(ri.content) <= _INSPECT_MAX_BYTES
+            outline = ri.json()["outline"]
+            assert len(outline) <= _COMPAT_INSPECT_MAX_OUTLINE
+
+            table_slices = [s for s in outline if s["kind"] == "table" and "Medal Table" in s["section_path"]]
+            assert len(table_slices) >= 4
+            assert len({s["slice_id"] for s in table_slices}) == len(table_slices)
+
+            # Separate later section is still preserved (not starved by table continuation chunks)
+            assert any("Methodology" in s["section_path"] for s in outline)
+
+            # Every returned table continuation slice can be opened with matching kind and slice_id
+            found_late_row = False
+            for sl in table_slices:
+                ro = await client.post(
+                    "/open",
+                    json={
+                        "contract": "agent-search/1",
+                        "url": "https://docs.example.org/medals",
+                        "slice_id": sl["slice_id"],
+                        "mode": "live",
+                    },
+                )
+                assert ro.status_code == 200
+                do = ro.json()
+                assert do["slice_id"] == sl["slice_id"]
+                assert do["kind"] == "table"
+                assert "Country | Gold | Silver | Note" in do["content"]
+                if "NEEDLE_ROW_Z99" in do["content"]:
+                    found_late_row = True
+            assert found_late_row is True
+    finally:
+        engine.close()
+
+
+async def test_stale_cached_pdf_entry_is_rejected_and_refetched_without_clearing_valid_cache(tmp_path):
+    pdf_url = "https://docs.example.org/legacy.pdf"
+    replaced_url = "https://docs.example.org/now-html"
+    html_url = "https://docs.example.org/valid.html"
+    fetch_calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        u = str(request.url)
+        fetch_calls.append(u)
+        if u == pdf_url:
+            return httpx.Response(200, headers={"Content-Type": "application/pdf"}, content=b"%PDF-1.7\nbinary")
+        if u == replaced_url:
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/html; charset=utf-8"},
+                text="<html><head><title>Replaced HTML</title></head><body><main><h1>Replaced HTML</h1><p>Clean HTML filing data now available.</p></main></body></html>",
+            )
+        return httpx.Response(404)
+
+    engine = FreshFindEngine(
+        db_path=tmp_path / "stale_pdf.db",
+        fetcher=PageFetcher(allow_private=True, transport=httpx.MockTransport(handler)),
+        page_ttl_seconds=300.0,
+    )
+    # Seed stale pre-fix PDF rows (with bogus passages) and one valid HTML row
+    for u in (pdf_url, replaced_url):
+        engine.cache.save_page(
+            url=u,
+            status_code=200,
+            content_type="application/pdf",
+            etag='"pdf-v1"',
+            last_modified=None,
+            title="Corrupt PDF",
+            clean_text="G corrupted pdf bytes",
+            primary_version=None,
+            sections={"Root": "G corrupted pdf bytes"},
+            freshness={"freshness_score": 0.5, "is_likely_outdated": False},
+            ttl_seconds=300.0,
+            passages=[
+                {
+                    "passage_id": "p_deadbeef00:0:21",
+                    "url": u,
+                    "title": "Corrupt PDF",
+                    "section_path": "Root",
+                    "text": "G corrupted pdf bytes",
+                    "char_start": 0,
+                    "char_end": 21,
+                    "token_estimate": 4,
+                }
+            ],
+            outline=[],
+        )
+    engine.cache.save_page(
+        url=html_url,
+        status_code=200,
+        content_type="text/html; charset=utf-8",
+        etag=None,
+        last_modified=None,
+        title="Valid HTML",
+        clean_text="Legitimate cached HTML content.",
+        primary_version=None,
+        sections={"Root": "Legitimate cached HTML content."},
+        freshness={"freshness_score": 0.8, "is_likely_outdated": False},
+        ttl_seconds=300.0,
+        passages=[
+            {
+                "passage_id": "p_1111111111:0:31",
+                "url": html_url,
+                "title": "Valid HTML",
+                "section_path": "Root",
+                "text": "Legitimate cached HTML content.",
+                "char_start": 0,
+                "char_end": 31,
+                "token_estimate": 5,
+            }
+        ],
+        outline=[],
+    )
+
+    app = create_app(engine)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            # 1. Cached application/pdf entry is rejected and sent to normal fetch path (returns 415 unsupported)
+            ri_pdf = await client.post(
+                "/inspect",
+                json={"contract": "agent-search/1", "url": pdf_url, "mode": "live"},
+            )
+            assert ri_pdf.status_code == 415
+            assert ri_pdf.json()["error"]["code"] == "unsupported"
+            assert pdf_url in fetch_calls
+
+            # 2. If the URL now serves clean HTML, normal fetch/extraction runs and refreshes that entry
+            ri_rep = await client.post(
+                "/inspect",
+                json={"contract": "agent-search/1", "url": replaced_url, "mode": "live"},
+            )
+            assert ri_rep.status_code == 200
+            assert replaced_url in fetch_calls
+            ro_rep = await client.post(
+                "/open",
+                json={"contract": "agent-search/1", "url": replaced_url, "slice_id": ri_rep.json()["outline"][0]["slice_id"], "mode": "live"},
+            )
+            assert ro_rep.status_code == 200
+            assert "Clean HTML filing data now available." in ro_rep.json()["content"]
+
+            # 3. Unrelated valid HTML cache entry remains intact and served without refetch
+            ri_ok = await client.post(
+                "/inspect",
+                json={"contract": "agent-search/1", "url": html_url, "mode": "live"},
+            )
+            assert ri_ok.status_code == 200
+            assert html_url not in fetch_calls
+    finally:
+        engine.close()

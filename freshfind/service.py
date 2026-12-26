@@ -23,7 +23,7 @@ from .extract import (
     rank_passages,
     select_within_budget,
 )
-from .fetcher import PageFetcher
+from .fetcher import PageFetcher, _is_unsupported_binary_content_type
 from .freshness import analyze_freshness, compare_documents, compute_drift, extract_html_signals
 from .models import (
     DriftReport,
@@ -278,6 +278,8 @@ class FreshFindEngine:
             and _url_origin(url) == allowed_cookie_origin
         )
         cached = None if use_cookie else self.cache.get_page(url)
+        if cached is not None and _is_unsupported_binary_content_type(cached.content_type):
+            cached = None
         if cached and not force_refresh and cached.expires_at > time.time():
             doc = self._doc_from_cached(cached)
             freshness = FreshnessInfo(**cached.freshness)

@@ -535,6 +535,8 @@ async def _compat_inspect(engine: FreshFindEngine, body: dict[str, Any]) -> JSON
     )
     if cached is not None and len(outline) < _COMPAT_INSPECT_MAX_OUTLINE:
         full_doc = engine._doc_from_cached(cached)
+        # First pass: keep every unrepresented section so long tables cannot starve later sections
+        remaining_tables: list[Any] = []
         for p in full_doc.passages:
             if len(outline) >= _COMPAT_INSPECT_MAX_OUTLINE:
                 break
@@ -544,6 +546,16 @@ async def _compat_inspect(engine: FreshFindEngine, body: dict[str, Any]) -> JSON
                 outline.append(_outline_entry(p))
                 seen_ids.add(p.passage_id)
                 covered_sections.add(p.section_path)
+            elif _classify_slice_kind(p.text) == "table":
+                remaining_tables.append(p)
+        # Second pass: include distinct table continuation chunks sharing an already-covered section_path
+        for p in remaining_tables:
+            if len(outline) >= _COMPAT_INSPECT_MAX_OUTLINE:
+                break
+            if p.passage_id in seen_ids:
+                continue
+            outline.append(_outline_entry(p))
+            seen_ids.add(p.passage_id)
 
     warnings = _normalize_compat_warnings(resp.warnings, freshness=resp.freshness, url=resp.url)
     payload = _fit_inspect_response_bytes(
