@@ -14,6 +14,58 @@ DEFAULT_USER_AGENT = "FreshFind/0.1 (HackTheFlame2.0; +https://github.com/freshf
 MAX_BYTES = 2 * 1024 * 1024  # 2 MB cap keeps RAM footprint small on 6 GB machines
 _NAT64_WELL_KNOWN_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")
 
+_BINARY_MEDIA_PREFIXES = ("image/", "audio/", "video/", "font/")
+_BINARY_MEDIA_TYPES = frozenset(
+    {
+        "application/pdf",
+        "application/octet-stream",
+        "application/zip",
+        "application/x-zip-compressed",
+        "application/gzip",
+        "application/x-gzip",
+        "application/x-tar",
+        "application/x-bzip2",
+        "application/x-7z-compressed",
+        "application/x-rar-compressed",
+        "application/msword",
+        "application/wasm",
+    }
+)
+_BINARY_MAGIC_PREFIXES = (
+    b"%PDF-",
+    b"\x89PNG\r\n\x1a\n",
+    b"\xff\xd8\xff",
+    b"GIF87a",
+    b"GIF89a",
+    b"PK\x03\x04",
+    b"\x1f\x8b",
+)
+
+
+def _media_type(content_type: str) -> str:
+    return (content_type or "").split(";", 1)[0].strip().lower()
+
+
+def _is_unsupported_binary_content_type(content_type: str) -> bool:
+    mt = _media_type(content_type)
+    if not mt:
+        return False
+    if mt.startswith(_BINARY_MEDIA_PREFIXES) or mt in _BINARY_MEDIA_TYPES:
+        return True
+    if mt.startswith("application/vnd.") and not (mt.endswith("+json") or mt.endswith("+xml")):
+        return True
+    return False
+
+
+def _looks_like_binary_bytes(sample: bytes) -> bool:
+    if not sample:
+        return False
+    if sample.startswith(_BINARY_MAGIC_PREFIXES):
+        return True
+    head = sample[:1024]
+    null_count = head.count(b"\x00")
+    return null_count >= 2 or (len(head) >= 32 and (null_count / len(head)) > 0.02)
+
 
 @dataclass
 class FetchResult:
@@ -93,23 +145,54 @@ class PageFetcher:
         )
 
     async def _stream_with_client(
-        self, client: httpx.AsyncClient, url: str, req_headers: dict[str, str]
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        req_headers: dict[str, str],
+        *,
+        follow_redirects: bool = True,
     ) -> FetchResult:
-        async with client.stream("GET", url, headers=req_headers) as resp:
+        async with client.stream("GET", url, headers=req_headers, follow_redirects=follow_redirects) as resp:
             headers = {k.lower(): v for k, v in resp.headers.items()}
+            content_type = headers.get("content-type", "text/html")
             if resp.status_code == 304:
                 return FetchResult(
                     url=url,
                     final_url=str(resp.url),
                     status_code=304,
-                    content_type=headers.get("content-type", "text/html"),
+                    content_type=content_type,
                     body="",
                     headers=headers,
                     not_modified=True,
                 )
+            if resp.status_code < 400 and _is_unsupported_binary_content_type(content_type):
+                mt = _media_type(content_type)
+                return FetchResult(
+                    url=url,
+                    final_url=str(resp.url),
+                    status_code=resp.status_code,
+                    content_type=content_type,
+                    body="",
+                    headers=headers,
+                    error=f"Unsupported binary content-type ({mt})",
+                )
             chunks: list[bytes] = []
             total = 0
+            sniffed = False
             async for chunk in resp.aiter_bytes():
+                if not sniffed and chunk:
+                    sniffed = True
+                    if resp.status_code < 400 and _looks_like_binary_bytes(chunk):
+                        label = "PDF" if chunk.startswith(b"%PDF-") else "binary"
+                        return FetchResult(
+                            url=url,
+                            final_url=str(resp.url),
+                            status_code=resp.status_code,
+                            content_type=content_type,
+                            body="",
+                            headers=headers,
+                            error=f"Unsupported {label} response content",
+                        )
                 total += len(chunk)
                 if total > self.max_bytes:
                     remaining = self.max_bytes - (total - len(chunk))
@@ -124,7 +207,7 @@ class PageFetcher:
                 url=url,
                 final_url=str(resp.url),
                 status_code=resp.status_code,
-                content_type=headers.get("content-type", "text/html"),
+                content_type=content_type,
                 body=text,
                 headers=headers,
             )
@@ -136,6 +219,8 @@ class PageFetcher:
         etag: str | None = None,
         last_modified: str | None = None,
         client: httpx.AsyncClient | None = None,
+        extra_headers: dict[str, str] | None = None,
+        follow_redirects: bool = True,
     ) -> FetchResult:
         ok, err = await asyncio.to_thread(validate_url, url, allow_private=self.allow_private)
         if not ok:
@@ -151,12 +236,18 @@ class PageFetcher:
             req_headers["If-None-Match"] = etag
         if last_modified:
             req_headers["If-Modified-Since"] = last_modified
+        if extra_headers:
+            req_headers.update(extra_headers)
 
         try:
             if client is not None:
-                return await self._stream_with_client(client, url, req_headers)
+                return await self._stream_with_client(
+                    client, url, req_headers, follow_redirects=follow_redirects
+                )
             async with self.create_client() as owned_client:
-                return await self._stream_with_client(owned_client, url, req_headers)
+                return await self._stream_with_client(
+                    owned_client, url, req_headers, follow_redirects=follow_redirects
+                )
         except Exception as exc:  # noqa: BLE001
             return FetchResult(
                 url=url,

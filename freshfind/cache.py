@@ -118,6 +118,17 @@ class FreshFindCache:
                 )
                 """
             )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS url_aliases (
+                    alias_url TEXT PRIMARY KEY,
+                    target_url TEXT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_url_aliases_target ON url_aliases(target_url)"
+            )
             self._conn.commit()
 
     def _row_to_page(self, row: sqlite3.Row) -> CachedPage:
@@ -149,10 +160,43 @@ class FreshFindCache:
             quality_signals=list(inj.get("quality", [])) if isinstance(inj, dict) else [],
         )
 
+    @staticmethod
+    def _trailing_slash_variant(url: str) -> str | None:
+        from urllib.parse import urlsplit, urlunsplit
+
+        try:
+            parts = urlsplit(url)
+        except ValueError:
+            return None
+        if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+            return None
+        if parts.path in ("", "/"):
+            return None
+        alt_path = parts.path.rstrip("/") if parts.path.endswith("/") else parts.path + "/"
+        return urlunsplit((parts.scheme, parts.netloc, alt_path, parts.query, parts.fragment))
+
     def get_page(self, url: str) -> CachedPage | None:
         with self._lock:
             row = self._conn.execute("SELECT * FROM pages WHERE url = ?", (url,)).fetchone()
-            return self._row_to_page(row) if row else None
+            if row is not None:
+                return self._row_to_page(row)
+            row = self._conn.execute(
+                """
+                SELECT p.* FROM url_aliases a
+                JOIN pages p ON p.url = a.target_url
+                WHERE a.alias_url = ?
+                """,
+                (url,),
+            ).fetchone()
+            if row is not None:
+                return self._row_to_page(row)
+            # Legacy fallback for existing rows saved before url_aliases (trailing-slash toggle only)
+            alt_url = self._trailing_slash_variant(url)
+            if alt_url:
+                row = self._conn.execute("SELECT * FROM pages WHERE url = ?", (alt_url,)).fetchone()
+                if row is not None:
+                    return self._row_to_page(row)
+            return None
 
     def get_latest_snapshot(self, url: str) -> CachedPage | None:
         with self._lock:
@@ -201,6 +245,7 @@ class FreshFindCache:
         locked_signals: list[str] | None = None,
         related_links: list[dict[str, Any]] | None = None,
         quality_signals: list[str] | None = None,
+        alias_url: str | None = None,
     ) -> CachedPage:
         ts = fetched_at or utc_now_iso()
         content_hash = hash_content(clean_text)
@@ -270,6 +315,15 @@ class FreshFindCache:
                     injection_json,
                 ),
             )
+            if alias_url and alias_url != url:
+                self._conn.execute(
+                    """
+                    INSERT INTO url_aliases (alias_url, target_url)
+                    VALUES (?, ?)
+                    ON CONFLICT(alias_url) DO UPDATE SET target_url=excluded.target_url
+                    """,
+                    (alias_url, url),
+                )
             if record_snapshot:
                 latest = self._conn.execute(
                     "SELECT content_hash, primary_version FROM page_snapshots WHERE url = ? ORDER BY id DESC LIMIT 1",

@@ -252,7 +252,7 @@ async def test_agent_search_v1_contract_corpus_and_errors(test_engine):
         assert first_slice["preview"][:40] in do["content"]
         assert isinstance(do["warnings"], list)
 
-        # Missing slice_id returns 404 without fabricating content
+        # Missing slice_id returns 404 with standardized error object without fabricating content
         ro_bad = await client.post(
             "/open",
             json={
@@ -263,9 +263,10 @@ async def test_agent_search_v1_contract_corpus_and_errors(test_engine):
             },
         )
         assert ro_bad.status_code == 404
-        assert ro_bad.json().get("error") == "slice_not_found"
+        assert ro_bad.json()["error"]["code"] == "not_found"
+        assert isinstance(ro_bad.json()["error"]["message"], str)
 
-        # Missing URL on /inspect returns 404
+        # Missing URL on /inspect returns 404 with standardized error object
         ri_missing = await client.post(
             "/inspect",
             json={
@@ -276,12 +277,14 @@ async def test_agent_search_v1_contract_corpus_and_errors(test_engine):
             },
         )
         assert ri_missing.status_code == 404
-        assert ri_missing.json().get("error") == "not_found"
+        assert ri_missing.json()["error"]["code"] == "not_found"
+        assert isinstance(ri_missing.json()["error"]["message"], str)
 
-        # Invalid contract input returns 400
+        # Invalid contract input returns 400 with standardized error object
         rf_bad = await client.post("/find", json={"contract": "agent-search/1", "query": ""})
         assert rf_bad.status_code == 400
-        assert rf_bad.json().get("error") == "invalid_request"
+        assert rf_bad.json()["error"]["code"] == "unsupported"
+        assert isinstance(rf_bad.json()["error"]["message"], str)
 
 
 async def test_agent_search_v1_open_after_live_cache_hit(tmp_path):
@@ -513,7 +516,7 @@ async def test_cache_preserves_headings_passages_and_injection_warnings(tmp_path
             assert r1.status_code == 200
             d1 = r1.json()
             assert calls["count"] == 1
-            assert any("hidden prompt-injection" in w.lower() for w in d1["warnings"])
+            assert any(w["code"] == "injection" and "hidden prompt-injection" in w["detail"].lower() for w in d1["warnings"])
             slice1 = d1["outline"][0]
             assert "Rate Limits" in slice1["section_path"]
 
@@ -532,7 +535,7 @@ async def test_cache_preserves_headings_passages_and_injection_warnings(tmp_path
             assert calls["count"] == 1
             assert d2["section_path"] == slice1["section_path"]
             assert "420 requests per minute" in d2["content"]
-            assert any("hidden prompt-injection" in w.lower() for w in d2["warnings"])
+            assert any(w["code"] == "injection" and "hidden prompt-injection" in w["detail"].lower() for w in d2["warnings"])
 
             # 3. Native /open cache hit preserves outline, passage_id, section_path, and injection flag
             r3 = await client.post(
@@ -741,7 +744,7 @@ async def test_compat_inspect_open_freshness_warnings_and_cache_hit(tmp_path):
             assert calls["old"] == 1
             assert d_i_old["freshness"]["is_likely_outdated"] is True
             assert "deprecated page" in d_i_old["freshness"]["deprecation_signals"]
-            assert any("deprecation" in w.lower() for w in d_i_old["warnings"])
+            assert any(w["code"] == "outdated" and "deprecation" in w["detail"].lower() for w in d_i_old["warnings"])
 
             ro_old = await client.post(
                 "/open",
@@ -758,7 +761,7 @@ async def test_compat_inspect_open_freshness_warnings_and_cache_hit(tmp_path):
             assert calls["old"] == 1  # served from cache
             assert d_o_old["freshness"]["is_likely_outdated"] is True
             assert "deprecated page" in d_o_old["freshness"]["deprecation_signals"]
-            assert any("deprecation" in w.lower() for w in d_o_old["warnings"])
+            assert any(w["code"] == "outdated" and "deprecation" in w["detail"].lower() for w in d_o_old["warnings"])
             assert "GET /v1/widgets" in d_o_old["content"]
 
             # Current page: no outdated flag or deprecation warning
@@ -776,7 +779,7 @@ async def test_compat_inspect_open_freshness_warnings_and_cache_hit(tmp_path):
             d_i_new = ri_new.json()
             assert d_i_new["freshness"]["is_likely_outdated"] is False
             assert d_i_new["freshness"]["deprecation_signals"] == []
-            assert not any("deprecation" in w.lower() or "outdated" in w.lower() for w in d_i_new["warnings"])
+            assert not any(w["code"] == "outdated" for w in d_i_new["warnings"])
     finally:
         engine.close()
 
@@ -1008,7 +1011,7 @@ async def test_compat_find_no_silent_corpus_fallback_when_live_fails(test_engine
         assert rf.status_code == 200
         df = rf.json()
         assert df["results"] == []
-        assert any("HTTP 202" in w for w in df["warnings"])
+        assert any(w["code"] == "partial" and "HTTP 202" in w["detail"] for w in df["warnings"])
 
         # Explicit opt-in restores fallback behavior
         monkeypatch.setenv("FRESHFIND_ALLOW_CORPUS_FALLBACK", "1")
@@ -1101,8 +1104,8 @@ async def test_find_fetch_deadline_returns_partial_results_and_cancels_slow_page
             result_urls = {item["url"] for item in df["results"]}
             assert result_urls == {"https://fast.example/1", "https://fast.example/2"}
             assert sorted(cancelled) == ["https://slow.example/1", "https://slow.example/2"]
-            assert any("https://slow.example/1" in w and "timed out" in w.lower() for w in df["warnings"])
-            assert any("https://slow.example/2" in w and "timed out" in w.lower() for w in df["warnings"])
+            assert any(w["code"] == "partial" and "https://slow.example/1" in w["detail"] and "timed out" in w["detail"].lower() for w in df["warnings"])
+            assert any(w["code"] == "partial" and "https://slow.example/2" in w["detail"] and "timed out" in w["detail"].lower() for w in df["warnings"])
     finally:
         engine.close()
 
@@ -1362,8 +1365,8 @@ async def test_find_timeout_uses_tavily_snippet_fallback_distinguished_from_page
             assert slow_item["section"] == "Search Snippet"
 
             assert "https://blocked.example/secret" not in by_url
-            assert any("snippet fallback" in w.lower() for w in df["warnings"])
-            assert any("Blocked private/reserved IP" in w for w in df["warnings"])
+            assert any(w["code"] == "partial" and "snippet fallback" in w["detail"].lower() for w in df["warnings"])
+            assert any("Blocked private/reserved IP" in w["detail"] for w in df["warnings"])
     finally:
         engine.close()
 
@@ -1491,11 +1494,11 @@ async def test_service_locked_http_statuses_login_redirect_and_cache_persistence
             )
             assert rf.status_code == 200
             warnings = rf.json()["warnings"]
-            assert any("HTTP 401" in w and "locked" in w.lower() for w in warnings)
-            assert any("HTTP 402" in w and "locked" in w.lower() for w in warnings)
-            assert any("HTTP 403" in w and "locked" in w.lower() for w in warnings)
-            assert any("login/paywall redirect" in w for w in warnings)
-            assert any("paywall gate" in w for w in warnings)
+            assert any(w["code"] == "login_required" and "HTTP 401" in w["detail"] for w in warnings)
+            assert any(w["code"] == "login_required" and "HTTP 402" in w["detail"] for w in warnings)
+            assert any(w["code"] == "login_required" and "HTTP 403" in w["detail"] for w in warnings)
+            assert any(w["code"] == "login_required" and "login/paywall redirect" in w["detail"] for w in warnings)
+            assert any(w["code"] == "login_required" and "paywall gate" in w["detail"] for w in warnings)
 
             # Locked warning persists across cache hit on /open
             ro = await client.post(
@@ -2014,5 +2017,646 @@ async def test_find_demotes_spam_and_preserves_quality_signals_on_cache_hit(tmp_
             assert res2[0]["url"] == "https://docs.widget.org/config"
             assert res2[0]["score"] > res2[1]["score"]
             assert all(v == 1 for v in fetch_counts.values())
+    finally:
+        engine.close()
+
+
+async def test_find_inspect_open_cache_key_matches_redirect_and_trailing_slash(tmp_path, monkeypatch):
+    from freshfind.fetcher import FetchResult
+    from freshfind.models import SearchCandidate
+    from freshfind import service as service_mod
+
+    req_slash = "https://docs.example.org/pep-0594"
+    final_slash = "https://docs.example.org/pep-0594/"
+    req_redirect = "https://docs.example.org/594"
+    final_redirect = "https://docs.example.org/peps/pep-0594/"
+
+    pages = {
+        req_slash: (
+            final_slash,
+            "<html><head><title>PEP 594</title></head><body><main>"
+            "<h1>PEP 594 Removing Dead Batteries</h1>"
+            "<p>This proposal removes deprecated standard library modules including asynchat and audioop.</p>"
+            "</main></body></html>",
+        ),
+        req_redirect: (
+            final_redirect,
+            "<html><head><title>PEP 594 Redirect</title></head><body><main>"
+            "<h1>PEP 594 Canonical Guide</h1>"
+            "<p>Redirected canonical page describing module removals in Python 3.13 releases.</p>"
+            "</main></body></html>",
+        ),
+    }
+    fetch_counts: dict[str, int] = {req_slash: 0, req_redirect: 0}
+
+    class RedirectFetcher(PageFetcher):
+        async def fetch(self, url: str, *, etag=None, last_modified=None, client=None) -> FetchResult:
+            fetch_counts[url] = fetch_counts.get(url, 0) + 1
+            final_url, body = pages[url]
+            return FetchResult(
+                url=url,
+                final_url=final_url,
+                status_code=200,
+                content_type="text/html",
+                body=body,
+            )
+
+    async def fake_run_search(query, **kwargs):
+        return (
+            "tavily_api",
+            [
+                SearchCandidate(url=req_slash, title="PEP 594", rank=1, provider="tavily_api"),
+                SearchCandidate(url=req_redirect, title="PEP 594 Redirect", rank=2, provider="tavily_api"),
+            ],
+            [],
+        )
+
+    monkeypatch.setattr(service_mod, "run_search", fake_run_search)
+    engine = FreshFindEngine(
+        db_path=tmp_path / "redirect_cache.db",
+        fetcher=RedirectFetcher(allow_private=True),
+        page_ttl_seconds=300.0,
+    )
+    app = create_app(engine)
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            rf = await client.post(
+                "/find",
+                json={"contract": "agent-search/1", "query": "PEP 594 dead batteries", "mode": "live"},
+            )
+            assert rf.status_code == 200
+            urls = [r["url"] for r in rf.json()["results"]]
+            assert final_slash in urls
+            assert final_redirect in urls
+            assert fetch_counts == {req_slash: 1, req_redirect: 1}
+
+            # Single canonical row per fetched page (no duplicates in pages table)
+            assert engine.cache.stats()["pages"] == 2
+            assert engine.cache.get_page(final_slash).url == final_slash
+            assert engine.cache.get_page(final_redirect).url == final_redirect
+            # Alias resolves original pre-redirect URLs to the exact same single cache row
+            assert engine.cache.get_page(req_slash).url == final_slash
+            assert engine.cache.get_page(req_redirect).url == final_redirect
+
+            # /inspect and /open with the exact URL returned by /find hit cache with zero refetches
+            for target_url in (final_slash, final_redirect):
+                ri = await client.post(
+                    "/inspect",
+                    json={"contract": "agent-search/1", "url": target_url, "query": "PEP 594", "mode": "live"},
+                )
+                assert ri.status_code == 200
+                outline = ri.json()["outline"]
+                assert outline
+
+                ro = await client.post(
+                    "/open",
+                    json={"contract": "agent-search/1", "url": target_url, "slice_id": outline[0]["slice_id"], "mode": "live"},
+                )
+                assert ro.status_code == 200
+                assert "PEP 594" in ro.json()["content"]
+
+            # Also verify native /open with original pre-redirect URL hits the single cached entry
+            ro_alias = await client.post("/open", json={"url": req_redirect, "mode": "live"})
+            assert ro_alias.status_code == 200
+            assert ro_alias.json()["cache_hit"] is True
+            assert fetch_counts == {req_slash: 1, req_redirect: 1}
+            assert engine.cache.stats()["pages"] == 2
+    finally:
+        engine.close()
+
+
+def test_cache_get_page_legacy_trailing_slash_fallback_without_merging_distinct_urls(tmp_path):
+    from freshfind.cache import FreshFindCache
+
+    cache = FreshFindCache(tmp_path / "legacy_slash.db")
+    try:
+        cache.save_page(
+            url="https://legacy.example.org/guide",
+            status_code=200,
+            content_type="text/html",
+            etag=None,
+            last_modified=None,
+            title="Guide",
+            clean_text="Legacy guide content.",
+            primary_version=None,
+            sections={"Guide": "Legacy guide content."},
+            freshness={"freshness_score": 0.5, "is_likely_outdated": False},
+        )
+        # Trailing-slash variant resolves the single existing row without creating a duplicate
+        hit = cache.get_page("https://legacy.example.org/guide/")
+        assert hit is not None
+        assert hit.url == "https://legacy.example.org/guide"
+        assert cache.stats()["pages"] == 1
+
+        # Distinct query parameters must never collide
+        assert cache.get_page("https://legacy.example.org/guide/?v=2") is None
+        assert cache.get_page("https://legacy.example.org/other/") is None
+    finally:
+        cache.close()
+
+
+async def test_fetcher_and_find_handle_pdf_and_binary_responses_gracefully(tmp_path, monkeypatch):
+    from freshfind.models import SearchCandidate
+    from freshfind import service as service_mod
+
+    pdf_bytes = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n1 0 obj <</Type/Catalog>> endobj\n"
+    png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + b"\x00" * 32
+    html_body = (
+        "<html><head><title>HTML Report Summary</title></head><body><main>"
+        "<h1>HTML Report Summary</h1>"
+        "<p>Annual earnings report summary with clean readable HTML content for indexing.</p>"
+        "</main></body></html>"
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/report.pdf":
+            return httpx.Response(200, headers={"Content-Type": "application/pdf"}, content=pdf_bytes)
+        if path == "/mislabelled-pdf":
+            return httpx.Response(200, headers={"Content-Type": "text/html"}, content=pdf_bytes)
+        if path == "/archive.bin":
+            return httpx.Response(200, headers={"Content-Type": "application/octet-stream"}, content=b"\x00\x01\x02\x03" * 20)
+        if path == "/chart.png":
+            return httpx.Response(200, headers={"Content-Type": "image/png"}, content=png_bytes)
+        if path == "/mislabelled-bin":
+            return httpx.Response(200, headers={"Content-Type": "text/plain"}, content=png_bytes)
+        if path == "/summary.html":
+            return httpx.Response(200, headers={"Content-Type": "text/html; charset=utf-8"}, text=html_body)
+        return httpx.Response(404)
+
+    fetcher = PageFetcher(allow_private=True, transport=httpx.MockTransport(handler))
+
+    # Direct fetcher checks reject PDF and binary before UTF-8 decoding
+    r_pdf = await fetcher.fetch("https://docs.example.org/report.pdf")
+    assert r_pdf.body == ""
+    assert r_pdf.error and "application/pdf" in r_pdf.error
+
+    r_mis_pdf = await fetcher.fetch("https://docs.example.org/mislabelled-pdf")
+    assert r_mis_pdf.body == ""
+    assert r_mis_pdf.error and "PDF" in r_mis_pdf.error
+
+    r_bin = await fetcher.fetch("https://docs.example.org/archive.bin")
+    assert r_bin.body == ""
+    assert r_bin.error and "application/octet-stream" in r_bin.error
+
+    r_png = await fetcher.fetch("https://docs.example.org/chart.png")
+    assert r_png.body == ""
+    assert r_png.error and "image/png" in r_png.error
+
+    r_mis_bin = await fetcher.fetch("https://docs.example.org/mislabelled-bin")
+    assert r_mis_bin.body == ""
+    assert r_mis_bin.error and "binary" in r_mis_bin.error.lower()
+
+    # /find skips binary/PDF candidates with warnings, does not cache them, and returns valid HTML
+    async def fake_run_search(query, **kwargs):
+        return (
+            "tavily_api",
+            [
+                SearchCandidate(url="https://docs.example.org/report.pdf", title="PDF", rank=1, provider="tavily_api"),
+                SearchCandidate(url="https://docs.example.org/mislabelled-pdf", title="MisPDF", rank=2, provider="tavily_api"),
+                SearchCandidate(url="https://docs.example.org/archive.bin", title="Bin", rank=3, provider="tavily_api"),
+                SearchCandidate(url="https://docs.example.org/summary.html", title="HTML", rank=4, provider="tavily_api"),
+            ],
+            [],
+        )
+
+    monkeypatch.setattr(service_mod, "run_search", fake_run_search)
+    engine = FreshFindEngine(
+        db_path=tmp_path / "pdf_guard.db",
+        fetcher=fetcher,
+        page_ttl_seconds=300.0,
+    )
+    app = create_app(engine)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            rf = await client.post(
+                "/find",
+                json={"contract": "agent-search/1", "query": "annual earnings report summary", "mode": "live"},
+            )
+            assert rf.status_code == 200
+            data = rf.json()
+            assert [r["url"] for r in data["results"]] == ["https://docs.example.org/summary.html"]
+            assert any("report.pdf" in w["detail"] and "application/pdf" in w["detail"] for w in data["warnings"])
+            assert any("mislabelled-pdf" in w["detail"] and "PDF" in w["detail"] for w in data["warnings"])
+            assert any("archive.bin" in w["detail"] and "application/octet-stream" in w["detail"] for w in data["warnings"])
+            # Only the valid HTML page was cached (no corrupted PDF/binary cache entries)
+            assert engine.cache.stats()["pages"] == 1
+            assert engine.cache.get_page("https://docs.example.org/report.pdf") is None
+
+            # Direct /inspect on a PDF URL fails gracefully with standardized unsupported error
+            ri = await client.post(
+                "/inspect",
+                json={"contract": "agent-search/1", "url": "https://docs.example.org/report.pdf", "mode": "live"},
+            )
+            assert ri.status_code == 415
+            assert ri.json()["error"]["code"] == "unsupported"
+            assert "application/pdf" in ri.json()["error"]["message"]
+    finally:
+        engine.close()
+
+
+async def test_http_202_and_empty_pages_are_not_cached_while_locked_pages_preserved(tmp_path, monkeypatch):
+    from freshfind.fetcher import FetchResult
+    from freshfind.models import SearchCandidate
+    from freshfind import service as service_mod
+
+    url_202 = "https://docs.example.org/challenge"
+    url_empty = "https://docs.example.org/js-shell"
+    url_locked_empty = "https://docs.example.org/login-only"
+    url_ok = "https://docs.example.org/good"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == url_202:
+            return httpx.Response(
+                202,
+                headers={"Content-Type": "text/html; charset=utf-8"},
+                text="<html><body><p>Checking your browser...</p></body></html>",
+            )
+        if str(request.url) == url_empty:
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/html; charset=utf-8"},
+                text="<html><head><title>App</title></head><body><script>boot();</script><div id='root'></div></body></html>",
+            )
+        if str(request.url) == url_locked_empty:
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/html; charset=utf-8"},
+                text="<html><head><title>Sign In</title></head><body><form><input type='password' name='pw'></form></body></html>",
+            )
+        if str(request.url) == url_ok:
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/html; charset=utf-8"},
+                text=(
+                    "<html><head><title>Good Guide</title></head><body><main>"
+                    "<h1>Good Guide</h1><p>Reliable documentation passage ready for indexing and retrieval.</p>"
+                    "</main></body></html>"
+                ),
+            )
+        return httpx.Response(404)
+
+    async def fake_run_search(query, **kwargs):
+        return (
+            "tavily_api",
+            [
+                SearchCandidate(url=url_202, title="Challenge", rank=1, provider="tavily_api"),
+                SearchCandidate(url=url_empty, title="Empty", rank=2, provider="tavily_api"),
+                SearchCandidate(url=url_locked_empty, title="Login", rank=3, provider="tavily_api"),
+                SearchCandidate(url=url_ok, title="Good", rank=4, provider="tavily_api"),
+            ],
+            [],
+        )
+
+    monkeypatch.setattr(service_mod, "run_search", fake_run_search)
+    engine = FreshFindEngine(
+        db_path=tmp_path / "empty_202.db",
+        fetcher=PageFetcher(allow_private=True, transport=httpx.MockTransport(handler)),
+        page_ttl_seconds=300.0,
+    )
+    app = create_app(engine)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            rf = await client.post(
+                "/find",
+                json={"contract": "agent-search/1", "query": "documentation guide", "mode": "live"},
+            )
+            assert rf.status_code == 200
+            data = rf.json()
+            assert [r["url"] for r in data["results"]] == [url_ok]
+            assert any(url_202 in w["detail"] and "HTTP 202" in w["detail"] for w in data["warnings"])
+            assert any(url_empty in w["detail"] and "no meaningful passages" in w["detail"].lower() for w in data["warnings"])
+            assert any(url_locked_empty in w["detail"] and w["code"] == "login_required" for w in data["warnings"])
+
+            # HTTP 202 and empty pages must NOT be cached; good and locked pages remain cached
+            assert engine.cache.get_page(url_202) is None
+            assert engine.cache.get_page(url_empty) is None
+            assert engine.cache.get_page(url_ok) is not None
+            assert engine.cache.get_page(url_locked_empty) is not None
+
+            # Direct /inspect on 202 and empty pages returns standardized error rather than empty outline
+            ri_202 = await client.post("/inspect", json={"contract": "agent-search/1", "url": url_202, "mode": "live"})
+            assert ri_202.status_code == 403
+            assert ri_202.json()["error"]["code"] == "blocked"
+            assert "HTTP 202" in ri_202.json()["error"]["message"]
+
+            ri_empty = await client.post("/inspect", json={"contract": "agent-search/1", "url": url_empty, "mode": "live"})
+            assert ri_empty.status_code == 502
+            assert ri_empty.json()["error"]["code"] == "internal"
+            assert "no meaningful passages" in ri_empty.json()["error"]["message"].lower()
+
+            # Still not cached after direct /inspect calls
+            assert engine.cache.get_page(url_202) is None
+            assert engine.cache.get_page(url_empty) is None
+    finally:
+        engine.close()
+
+
+async def test_official_agent_search_v1_schemas_kinds_warnings_errors_and_limits(tmp_path, monkeypatch):
+    import re
+    from freshfind.main import (
+        _ALLOWED_ERROR_CODES,
+        _ALLOWED_WARNING_CODES,
+        _FIND_MAX_BYTES,
+        _INSPECT_MAX_BYTES,
+        _OPEN_MAX_BYTES,
+        _classify_warning,
+        _map_runtime_error,
+    )
+
+    rich_html = (
+        "<html><head><title>Metrics Spec</title>"
+        '<meta property="article:modified_time" content="2026-12-01T10:20:30Z">'
+        "</head><body><main>"
+        "<h1>Metrics Spec</h1>"
+        "<h2>Overview</h2>"
+        "<p>Overview paragraph explaining service latency budgets and error-rate targets cleanly.</p>"
+        "<h2>Pricing Table</h2>"
+        "<table><thead><tr><th>Tier</th><th>Price</th></tr></thead>"
+        "<tbody><tr><td>Pro</td><td>$49</td></tr><tr><td>Team</td><td>$99</td></tr></tbody></table>"
+        "<h2>Throughput Chart</h2>"
+        '<svg aria-label="Q4 throughput"><title>Throughput</title><text>1200 rps</text></svg>'
+        "</main></body></html>"
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/metrics":
+            return httpx.Response(200, headers={"Content-Type": "text/html"}, text=rich_html)
+        if request.url.path == "/403":
+            return httpx.Response(403, headers={"Content-Type": "text/html"}, text="Forbidden")
+        if request.url.path == "/404":
+            return httpx.Response(404, headers={"Content-Type": "text/html"}, text="Not Found")
+        if request.url.path == "/pdf":
+            return httpx.Response(200, headers={"Content-Type": "application/pdf"}, content=b"%PDF-1.7\n")
+        return httpx.Response(500, headers={"Content-Type": "text/html"}, text="Server Error")
+
+    fetcher = PageFetcher(allow_private=True, transport=httpx.MockTransport(handler))
+    engine = FreshFindEngine(db_path=tmp_path / "official_contract.db", fetcher=fetcher, page_ttl_seconds=300.0)
+    app = create_app(engine)
+    ymd_re = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            # 1. /find exact required fields, types, length limits, and source dispatch
+            rf = await client.post(
+                "/find",
+                json={
+                    "contract": "agent-search/1",
+                    "query": "Acme authentication OAuth2 PKCE rate limit",
+                    "role": "developer",
+                    "freshness": "latest",
+                    "source": "corpus",
+                },
+            )
+            assert rf.status_code == 200
+            assert len(rf.content) <= _FIND_MAX_BYTES
+            df = rf.json()
+            assert isinstance(df["results"], list) and df["results"]
+            assert isinstance(df["warnings"], list)
+            for item in df["results"]:
+                assert isinstance(item["url"], str) and item["url"].startswith(("http://", "https://"))
+                assert isinstance(item["title"], str) and item["title"]
+                assert item["date"] is None or (isinstance(item["date"], str) and ymd_re.match(item["date"]))
+                assert isinstance(item["trust"], (int, float)) and not isinstance(item["trust"], bool)
+                assert 0.0 <= item["trust"] <= 1.0
+                assert isinstance(item["why"], str) and len(item["why"]) <= 300
+            for w in df["warnings"]:
+                assert isinstance(w, dict) and w["code"] in _ALLOWED_WARNING_CODES
+                assert isinstance(w["detail"], str) and len(w["detail"]) <= 300
+
+            # 2. /inspect + /open exact schemas and section/table/chart kind consistency
+            ri = await client.post(
+                "/inspect",
+                json={
+                    "contract": "agent-search/1",
+                    "url": "https://docs.example.org/metrics",
+                    "query": None,
+                    "source": "live",
+                },
+            )
+            assert ri.status_code == 200
+            assert len(ri.content) <= _INSPECT_MAX_BYTES
+            di = ri.json()
+            assert di["warnings"] == []  # empty warnings array preserved
+            assert 1 <= len(di["outline"]) <= 200
+            kinds_seen = set()
+            for sl in di["outline"]:
+                assert isinstance(sl["slice_id"], str) and 1 <= len(sl["slice_id"]) <= 200
+                assert sl["kind"] in ("section", "table", "chart")
+                assert isinstance(sl["title"], str)
+                assert isinstance(sl["tokens"], int) and not isinstance(sl["tokens"], bool) and sl["tokens"] >= 0
+                kinds_seen.add(sl["kind"])
+            assert {"section", "table", "chart"}.issubset(kinds_seen)
+
+            for kind_name in ("section", "table", "chart"):
+                sl = next(s for s in di["outline"] if s["kind"] == kind_name)
+                ro = await client.post(
+                    "/open",
+                    json={
+                        "contract": "agent-search/1",
+                        "url": "https://docs.example.org/metrics",
+                        "slice_id": sl["slice_id"],
+                        "mode": "live",
+                    },
+                )
+                assert ro.status_code == 200
+                assert len(ro.content) <= _OPEN_MAX_BYTES
+                do = ro.json()
+                assert do["slice_id"] == sl["slice_id"]
+                assert do["kind"] == sl["kind"] == kind_name
+                assert isinstance(do["content"], str) and do["content"]
+                assert do["date"] == "2026-12-01"
+                assert do["warnings"] == []
+
+            # 3. Standardized error codes: unsupported, blocked, not_found, internal
+            err_cases = [
+                ("/find", {"contract": "agent-search/1", "query": ""}, 400, "unsupported"),
+                ("/inspect", {"contract": "agent-search/1", "url": "https://docs.example.org/pdf", "mode": "live"}, 415, "unsupported"),
+                ("/inspect", {"contract": "agent-search/1", "url": "https://docs.example.org/403", "mode": "live"}, 403, "blocked"),
+                ("/inspect", {"contract": "agent-search/1", "url": "https://docs.example.org/404", "mode": "live"}, 404, "not_found"),
+                ("/inspect", {"contract": "agent-search/1", "url": "https://docs.example.org/500", "mode": "live"}, 502, "internal"),
+            ]
+            for path, body, exp_status, exp_code in err_cases:
+                resp = await client.post(path, json=body)
+                assert resp.status_code == exp_status
+                err = resp.json()["error"]
+                assert isinstance(err, dict)
+                assert err["code"] == exp_code and err["code"] in _ALLOWED_ERROR_CODES
+                assert isinstance(err["message"], str) and err["message"]
+
+            # Malformed JSON body returns standardized error
+            r_bad_json = await client.post("/find", content=b"{not-json", headers={"Content-Type": "application/json"})
+            assert r_bad_json.status_code == 400
+            assert r_bad_json.json()["error"]["code"] == "unsupported"
+    finally:
+        engine.close()
+
+    # 4. All 6 warning codes & detail truncation <= 300 chars
+    long_msg = "X" * 450
+    w_samples = {
+        "login_required": "Access locked (HTTP 401 Unauthorized): authentication required",
+        "not_found": "URL not found: https://docs.example/missing",
+        "outdated": "Deprecation notice on https://docs.example/old: deprecated page",
+        "injection": "Hidden prompt-injection content stripped: ignore previous instructions",
+        "partial": "https://slow.example/doc: fetch timed out; using search snippet fallback",
+        "other": f"Notice: {long_msg}",
+    }
+    for expected_code, msg in w_samples.items():
+        obj = _classify_warning(msg)
+        assert obj["code"] == expected_code
+        assert isinstance(obj["detail"], str) and len(obj["detail"]) <= 300
+    assert _map_runtime_error("HTTP 403 Forbidden") == (403, "blocked")
+    assert _map_runtime_error("Unsupported binary content-type (application/pdf)") == (415, "unsupported")
+    assert _map_runtime_error("HTTP 404 Not Found") == (404, "not_found")
+    assert _map_runtime_error("Connection reset") == (502, "internal")
+
+
+async def test_official_account_auth_scoped_never_leaked_or_cached(tmp_path, caplog):
+    import logging
+
+    seen_cookies: dict[str, str | None] = {}
+    seen_redirects: dict[str, bool] = {}
+
+    class AuthFetcher(PageFetcher):
+        async def fetch(
+            self,
+            url: str,
+            *,
+            etag=None,
+            last_modified=None,
+            client=None,
+            extra_headers=None,
+            follow_redirects=True,
+        ):
+            from freshfind.fetcher import FetchResult
+
+            cookie = (extra_headers or {}).get("Cookie")
+            seen_cookies[url] = cookie
+            seen_redirects[url] = follow_redirects
+            if url == "https://portal.test/secret":
+                if cookie == "session=secret-tok-999":
+                    return FetchResult(
+                        url=url,
+                        final_url=url,
+                        status_code=200,
+                        content_type="text/html",
+                        body="<html><head><title>Private Thread</title></head><body><main><h1>Private Thread</h1><p>Member-only diagnosis note.</p></main></body></html>",
+                    )
+                return FetchResult(url=url, final_url=url, status_code=401, content_type="text/html", body="")
+            return FetchResult(
+                url=url,
+                final_url=url,
+                status_code=200,
+                content_type="text/html",
+                body="<html><head><title>Public</title></head><body><main><h1>Public</h1><p>Public docs text.</p></main></body></html>",
+            )
+
+    engine = FreshFindEngine(db_path=tmp_path / "acct.db", fetcher=AuthFetcher(allow_private=True), page_ttl_seconds=300.0)
+    app = create_app(engine)
+    account = {
+        "username": "alice@example.test",
+        "password": "super-secret-password-xyz",
+        "login_url": "https://portal.test/login",
+        "cookie": "session=secret-tok-999",
+    }
+    try:
+        caplog.set_level(logging.DEBUG)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            # Matching origin receives cookie, bypasses shared cache, disables redirects, and leaks zero secrets
+            ri = await client.post(
+                "/inspect",
+                json={
+                    "contract": "agent-search/1",
+                    "url": "https://portal.test/secret",
+                    "query": "diagnosis",
+                    "account": account,
+                    "mode": "live",
+                },
+            )
+            assert ri.status_code == 200
+            assert seen_cookies["https://portal.test/secret"] == "session=secret-tok-999"
+            assert seen_redirects["https://portal.test/secret"] is False
+            assert engine.cache.get_page("https://portal.test/secret") is None  # not persisted
+
+            slice_id = ri.json()["outline"][0]["slice_id"]
+            ro = await client.post(
+                "/open",
+                json={
+                    "contract": "agent-search/1",
+                    "url": "https://portal.test/secret",
+                    "slice_id": slice_id,
+                    "account": account,
+                    "mode": "live",
+                },
+            )
+            assert ro.status_code == 200
+            assert "Member-only diagnosis note." in ro.json()["content"]
+
+            # Different origin must NOT receive credentials
+            r_other = await client.post(
+                "/inspect",
+                json={
+                    "contract": "agent-search/1",
+                    "url": "https://other.example/public",
+                    "account": account,
+                    "mode": "live",
+                },
+            )
+            assert r_other.status_code == 200
+            assert seen_cookies["https://other.example/public"] is None
+            assert seen_redirects["https://other.example/public"] is True
+
+            # Request without account still fails with standardized blocked error on protected page
+            r_no_acct = await client.post(
+                "/inspect",
+                json={"contract": "agent-search/1", "url": "https://portal.test/secret", "mode": "live"},
+            )
+            assert r_no_acct.status_code == 403
+            assert r_no_acct.json()["error"]["code"] == "blocked"
+
+            # Malformed account rejected cleanly without echoing credentials
+            r_bad_acct = await client.post(
+                "/inspect",
+                json={
+                    "contract": "agent-search/1",
+                    "url": "https://portal.test/secret",
+                    "account": {"cookie": 123, "password": "super-secret-password-xyz"},
+                },
+            )
+            assert r_bad_acct.status_code == 400
+            assert r_bad_acct.json()["error"]["code"] == "unsupported"
+
+            # Ensure no credentials appear in responses or captured logs
+            combined_out = ri.text + ro.text + r_other.text + r_no_acct.text + r_bad_acct.text + caplog.text
+            for secret in ("super-secret-password-xyz", "secret-tok-999", "alice@example.test"):
+                assert secret not in combined_out
+    finally:
+        engine.close()
+
+
+async def test_compat_inspect_caps_outline_at_200_slices(tmp_path):
+    from freshfind.main import _COMPAT_INSPECT_MAX_OUTLINE, _INSPECT_MAX_BYTES
+
+    sections = "".join(f"<h2>Section {i}</h2><p>Content item {i} describes feature {i}.</p>" for i in range(230))
+    huge_html = f"<html><head><title>230 Sections</title></head><body><main>{sections}</main></body></html>"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"Content-Type": "text/html"}, text=huge_html)
+
+    engine = FreshFindEngine(
+        db_path=tmp_path / "cap200.db",
+        fetcher=PageFetcher(allow_private=True, transport=httpx.MockTransport(handler)),
+        page_ttl_seconds=300.0,
+    )
+    app = create_app(engine)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            ri = await client.post(
+                "/inspect",
+                json={"contract": "agent-search/1", "url": "https://docs.example.org/230", "mode": "live"},
+            )
+            assert ri.status_code == 200
+            assert len(ri.content) <= _INSPECT_MAX_BYTES
+            assert len(ri.json()["outline"]) <= _COMPAT_INSPECT_MAX_OUTLINE
     finally:
         engine.close()

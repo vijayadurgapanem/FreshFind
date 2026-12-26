@@ -8,6 +8,7 @@ import json
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from bs4 import BeautifulSoup
 import httpx
@@ -43,6 +44,23 @@ from .verify import verify_claim
 
 class URLNotFoundError(RuntimeError):
     """Raised when a requested URL is not found in the local corpus or returns HTTP 404."""
+
+
+def _url_origin(url: str) -> tuple[str, str, int | None] | None:
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https") or not parts.hostname:
+        return None
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 80 if scheme == "http" else 443
+    return scheme, parts.hostname.lower(), port
 
 
 class FreshFindEngine:
@@ -129,6 +147,7 @@ class FreshFindEngine:
         content_type: str,
         freshness: FreshnessInfo,
         doc: ExtractedDocument,
+        alias_url: str | None = None,
     ) -> None:
         self.cache.save_page(
             url=url,
@@ -149,6 +168,7 @@ class FreshFindEngine:
             locked_signals=doc.locked_signals,
             related_links=[l.model_dump() for l in doc.related_links],
             quality_signals=doc.quality_signals,
+            alias_url=alias_url,
         )
 
     @staticmethod
@@ -190,6 +210,8 @@ class FreshFindEngine:
         force_refresh: bool = False,
         reference_date: str | None = None,
         http_client: httpx.AsyncClient | None = None,
+        cookie_header: str | None = None,
+        allowed_cookie_origin: tuple[str, str, int | None] | None = None,
     ) -> tuple[ExtractedDocument | None, FreshnessInfo | None, DriftReport, int, bool, str, str | None]:
         """Load, parse, analyze freshness, and compute drift for one URL."""
         active_corpus = corpus or self.corpus
@@ -249,8 +271,13 @@ class FreshFindEngine:
         if mode == "corpus":
             return None, None, DriftReport(), 404, False, "", f"URL not found in local corpus: {url}"
 
-        # 3. Fresh cache check (unless forced refresh)
-        cached = self.cache.get_page(url)
+        # 3. Fresh cache check (bypass shared cache when sending scoped request credentials)
+        use_cookie = bool(
+            cookie_header
+            and allowed_cookie_origin is not None
+            and _url_origin(url) == allowed_cookie_origin
+        )
+        cached = None if use_cookie else self.cache.get_page(url)
         if cached and not force_refresh and cached.expires_at > time.time():
             doc = self._doc_from_cached(cached)
             freshness = FreshnessInfo(**cached.freshness)
@@ -262,13 +289,23 @@ class FreshFindEngine:
             )
             return doc, freshness, drift, cached.status_code, True, cached.content_type, None
 
-        # 4. Live HTTP fetch with conditional headers
-        fetched = await self.fetcher.fetch(
-            url,
-            etag=cached.etag if cached else None,
-            last_modified=cached.last_modified if cached else None,
-            client=http_client,
-        )
+        # 4. Live HTTP fetch with conditional headers (never follow cross-origin redirects with cookies)
+        if use_cookie and cookie_header:
+            fetched = await self.fetcher.fetch(
+                url,
+                etag=None,
+                last_modified=None,
+                client=http_client,
+                extra_headers={"Cookie": cookie_header},
+                follow_redirects=False,
+            )
+        else:
+            fetched = await self.fetcher.fetch(
+                url,
+                etag=cached.etag if cached else None,
+                last_modified=cached.last_modified if cached else None,
+                client=http_client,
+            )
         if fetched.error:
             return None, None, DriftReport(), 0, False, "", fetched.error
         if fetched.not_modified and cached:
@@ -302,6 +339,17 @@ class FreshFindEngine:
                 err_msg = f"HTTP {fetched.status_code}"
             return None, None, DriftReport(), fetched.status_code, False, fetched.content_type, err_msg
 
+        if fetched.status_code == 202:
+            return (
+                None,
+                None,
+                DriftReport(),
+                fetched.status_code,
+                False,
+                fetched.content_type,
+                "HTTP 202 Accepted: deferred or challenge response returned no usable page content",
+            )
+
         doc, freshness = self._extract_and_analyze(
             url=fetched.final_url,
             body=fetched.body,
@@ -311,19 +359,34 @@ class FreshFindEngine:
         )
         if is_login_redirect(url, fetched.final_url) and "login/paywall redirect" not in doc.locked_signals:
             doc.locked_signals.append("login/paywall redirect")
+        if not doc.locked_signals and not any(p.text.strip() for p in doc.passages):
+            return (
+                None,
+                None,
+                DriftReport(),
+                fetched.status_code,
+                False,
+                fetched.content_type,
+                "Empty page: extraction produced no meaningful passages",
+            )
+        canonical_url = fetched.final_url or url
+        if canonical_url != url and prev_snapshot is None:
+            prev_snapshot = self.cache.get_latest_snapshot(canonical_url)
         drift = compute_drift(
             prev_snapshot,
             current_clean_text=doc.full_text,
             current_sections=doc.sections,
             current_version=freshness.primary_version,
         )
-        self._save_extracted_page(
-            url=url,
-            status_code=fetched.status_code,
-            content_type=fetched.content_type,
-            freshness=freshness,
-            doc=doc,
-        )
+        if not use_cookie:
+            self._save_extracted_page(
+                url=canonical_url,
+                status_code=fetched.status_code,
+                content_type=fetched.content_type,
+                freshness=freshness,
+                doc=doc,
+                alias_url=url if canonical_url != url else None,
+            )
         return doc, freshness, drift, fetched.status_code, False, fetched.content_type, None
 
     async def find(self, req: FindRequest) -> FindResponse:
@@ -651,7 +714,13 @@ class FreshFindEngine:
             latency_ms=round((time.perf_counter() - t0) * 1000, 2),
         )
 
-    async def open(self, req: OpenRequest) -> OpenResponse:
+    async def open(
+        self,
+        req: OpenRequest,
+        *,
+        cookie_header: str | None = None,
+        allowed_cookie_origin: tuple[str, str, int | None] | None = None,
+    ) -> OpenResponse:
         t0 = time.perf_counter()
         active_corpus = self._get_corpus(req.corpus_dir)
         warnings: list[str] = []
@@ -663,6 +732,8 @@ class FreshFindEngine:
             corpus=active_corpus,
             force_refresh=req.force_refresh,
             reference_date=req.reference_date,
+            cookie_header=cookie_header,
+            allowed_cookie_origin=allowed_cookie_origin,
         )
         if err or doc is None or freshness is None:
             if status_code == 404:

@@ -780,3 +780,30 @@ def test_quality_filter_does_not_penalize_concise_code_tables_or_docs():
         source_kind="search_snippet",
     )
     assert _quality_multiplier(snip, ["snippet"], tokenize(snip.text), ["thin_content", "parked_domain"]) == 1.0
+
+
+def test_extract_document_rejects_pdf_and_binary_content_types():
+    pdf_raw = "%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\nstream\n<fake>binary</fake>\nendstream\n%%EOF"
+
+    # Explicit application/pdf content-type
+    doc_pdf = extract_document("https://example.org/report.pdf", pdf_raw, content_type="application/pdf")
+    assert doc_pdf.full_text == ""
+    assert doc_pdf.passages == []
+    assert doc_pdf.outline == []
+    assert doc_pdf.raw_tokens == 0
+
+    # Mislabelled text/html carrying raw %PDF- header
+    doc_sniff = extract_document("https://example.org/disguised", pdf_raw, content_type="text/html")
+    assert doc_sniff.full_text == ""
+    assert doc_sniff.passages == []
+
+    # Other binary content types
+    for ct in ("application/octet-stream", "application/zip", "image/png", "audio/mpeg"):
+        doc_bin = extract_document("https://example.org/file", "<p>not html</p>", content_type=ct)
+        assert doc_bin.full_text == ""
+        assert doc_bin.passages == []
+
+    # Normal HTML extraction still works
+    normal = extract_document("https://example.org/doc", "<html><body><main><h1>Docs</h1><p>Useful guide text.</p></main></body></html>")
+    assert normal.passages
+    assert "Useful guide text." in normal.full_text

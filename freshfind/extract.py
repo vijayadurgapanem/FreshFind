@@ -855,6 +855,14 @@ def extract_document(
     soup: BeautifulSoup | None = None,
 ) -> ExtractedDocument:
     """Parse HTML/text into clean text, heading-aware passages, and structured outline."""
+    ct_media = (content_type or "").split(";", 1)[0].strip().lower()
+    if (
+        ct_media in ("application/pdf", "application/octet-stream", "application/zip", "application/gzip")
+        or ct_media.startswith(("image/", "audio/", "video/", "font/"))
+        or (soup is None and html_or_text.lstrip().startswith("%PDF-"))
+    ):
+        return ExtractedDocument(url=url, title=url, full_text="", raw_tokens=0)
+
     is_html = soup is not None or "html" in content_type.lower() or ("<" in html_or_text and ">" in html_or_text)
     raw_full_tokens = estimate_tokens(html_or_text)
 
