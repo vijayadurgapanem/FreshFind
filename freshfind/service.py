@@ -500,12 +500,32 @@ class FreshFindEngine:
                         )
             else:
                 async with self.fetcher.create_client() as pooled_client:
-                    tasks = [asyncio.create_task(process_candidate(c, pooled_client)) for c in candidates]
-                    done, pending = await asyncio.wait(tasks, timeout=effective_fetch_budget)
-                    for task in pending:
-                        task.cancel()
-                    if pending:
-                        await asyncio.gather(*pending, return_exceptions=True)
+                    # Re-check remaining overall budget after client setup so initialization never overflows the deadline
+                    effective_fetch_budget = min(
+                        self.find_fetch_budget,
+                        self.find_total_budget - (time.perf_counter() - t0),
+                    )
+                    if effective_fetch_budget <= 0.0:
+                        tasks = []
+                        done = set()
+                        pending = set()
+                        warnings.append(
+                            f"Overall /find budget ({self.find_total_budget:.1f}s) exhausted before fetch start; skipping live page fetches."
+                        )
+                        for cand in candidates:
+                            snippet_passage = _snippet_fallback(cand) if cand.provider == "tavily_api" else None
+                            if snippet_passage is not None:
+                                all_passages.append(snippet_passage)
+                                warnings.append(
+                                    f"{cand.url}: skipped live fetch (overall budget exhausted); using search snippet fallback"
+                                )
+                    else:
+                        tasks = [asyncio.create_task(process_candidate(c, pooled_client)) for c in candidates]
+                        done, pending = await asyncio.wait(tasks, timeout=effective_fetch_budget)
+                        for task in pending:
+                            task.cancel()
+                        if pending:
+                            await asyncio.gather(*pending, return_exceptions=True)
         elif candidates:
             tasks = [asyncio.create_task(process_candidate(c, None)) for c in candidates]
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -806,7 +826,12 @@ class FreshFindEngine:
                 warnings.append(f"Section '{req.section}' not found; returning top matching content.")
 
         if req.query:
-            ranked = rank_passages(passages, req.query, prefer_fresh=True)
+            ranked = rank_passages(
+                passages,
+                req.query,
+                prefer_fresh=req.prefer_fresh,
+                role=req.role,
+            )
             selected = select_within_budget(ranked, token_budget=req.max_tokens, max_per_page=10)
         else:
             # Return leading passages within max_tokens while exposing full outline

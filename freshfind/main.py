@@ -7,6 +7,8 @@ import json
 import os
 import re
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+import math
 from typing import Any, AsyncIterator, Literal
 from urllib.parse import urlparse
 
@@ -52,6 +54,28 @@ _FRESHNESS_DISABLE_VALUES = frozenset(
 _FRESHNESS_PREFER_VALUES = frozenset(
     {"latest", "recent", "fresh", "current", "new", "true", "on", "today", "week", "month", "year"}
 )
+_HISTORICAL_YEAR_RE = re.compile(r"\b(19\d{2}|20\d{2})\b")
+_HISTORICAL_AS_OF_RE = re.compile(r"\bas\s+of\s+(?:19\d{2}|20\d{2})\b", re.IGNORECASE)
+_CURRENT_INTENT_RE = re.compile(
+    r"\b(?:latest|newest|current(?:ly)?|most\s+recent|today|now|this\s+year)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_historical_query(query: str | None, reference_date: str | None = None) -> bool:
+    if not query or not query.strip():
+        return False
+    if _CURRENT_INTENT_RE.search(query):
+        return False
+    if _HISTORICAL_AS_OF_RE.search(query):
+        return True
+    ref_year = datetime.now(timezone.utc).year
+    if reference_date:
+        m_ref = re.match(r"^(\d{4})", reference_date.strip())
+        if m_ref:
+            ref_year = int(m_ref.group(1))
+    years = [int(y) for y in _HISTORICAL_YEAR_RE.findall(query)]
+    return any(1900 <= y <= ref_year - 1 for y in years)
 
 
 def _format_date_ymd(raw: str | None) -> str | None:
@@ -100,7 +124,9 @@ def _compute_trust(p: Any, query: str) -> float:
     freshness = getattr(p, "freshness", None)
     if freshness is not None:
         if freshness.is_likely_outdated:
-            score -= 0.15
+            # Don't penalize authoritative historical records purely for age when the query targets a past year
+            if freshness.deprecation_signals or not _is_historical_query(query):
+                score -= 0.15
         elif freshness.date_source:
             score += (freshness.freshness_score - 0.5) * 0.16
     return round(max(0.0, min(1.0, score)), 3)
@@ -233,10 +259,10 @@ def _compat_mode(body: dict[str, Any]) -> str:
     return "live"
 
 
-def _compat_prefer_fresh(body: dict[str, Any]) -> bool:
+def _compat_prefer_fresh(body: dict[str, Any], query: str | None = None) -> bool:
     raw = body.get("freshness")
     if raw is None:
-        return True
+        return not _is_historical_query(query, _compat_reference_date(body))
     if isinstance(raw, bool):
         return raw
     if isinstance(raw, str):
@@ -393,7 +419,7 @@ async def _compat_find(engine: FreshFindEngine, body: dict[str, Any]) -> JSONRes
                 max_results=max_results,
                 token_budget=_COMPAT_FIND_TOKEN_BUDGET,
                 max_passages_per_page=_COMPAT_FIND_MAX_PER_PAGE,
-                prefer_fresh=_compat_prefer_fresh(body),
+                prefer_fresh=_compat_prefer_fresh(body, query.strip()),
                 role=role,
                 reference_date=_compat_reference_date(body),
             )
@@ -492,6 +518,8 @@ async def _compat_inspect(engine: FreshFindEngine, body: dict[str, Any]) -> JSON
     req_url = url.strip()
     raw_query = body.get("query")
     query = raw_query.strip() if isinstance(raw_query, str) and raw_query.strip() else None
+    raw_role = body.get("role")
+    role = raw_role.strip() if isinstance(raw_role, str) and raw_role.strip() else None
 
     try:
         resp = await engine.open(
@@ -500,6 +528,8 @@ async def _compat_inspect(engine: FreshFindEngine, body: dict[str, Any]) -> JSON
                 query=query,
                 max_tokens=1500,
                 check_drift=False,
+                prefer_fresh=_compat_prefer_fresh(body, query),
+                role=role,
                 mode=_compat_mode(body),  # type: ignore[arg-type]
                 reference_date=_compat_reference_date(body),
             ),
@@ -544,9 +574,12 @@ async def _compat_inspect(engine: FreshFindEngine, body: dict[str, Any]) -> JSON
     if cached is not None and len(outline) < _COMPAT_INSPECT_MAX_OUTLINE:
         full_doc = engine._doc_from_cached(cached)
         q_tok_set = set(tokenize(query)) if query else set()
-        # First pass: keep every unrepresented section so long tables cannot starve later sections
+        # Pass 1: every unrepresented section so long tables cannot starve later sections
+        # Pass 2: distinct table continuation chunks sharing an already-covered section_path
+        # Pass 3: remaining non-table passages in long sections so facts in passage #2..#N are discoverable
         unrep_sections: list[Any] = []
         remaining_tables: list[Any] = []
+        remaining_passages: list[Any] = []
         for p in full_doc.passages:
             if p.passage_id in seen_ids:
                 continue
@@ -555,28 +588,50 @@ async def _compat_inspect(engine: FreshFindEngine, body: dict[str, Any]) -> JSON
                 covered_sections.add(p.section_path)
             elif _classify_slice_kind(p.text) == "table":
                 remaining_tables.append(p)
-        # On oversized documents (> 200 slices), order unrepresented sections and continuation tables
-        # by query token overlap so the most relevant slices survive the 200-slice cap.
-        if query and len(full_doc.passages) > _COMPAT_INSPECT_MAX_OUTLINE and q_tok_set:
-            def _q_overlap(p: Any) -> int:
-                return len(q_tok_set & set(tokenize(f"{p.section_path} {p.text}")))
-            unrep_sections.sort(key=_q_overlap, reverse=True)
-            remaining_tables.sort(key=_q_overlap, reverse=True)
-        for p in unrep_sections:
+            else:
+                remaining_passages.append(p)
+
+        # IDF-weighted relevance scoring across all cached passages (emphasizes rare tokens, numbers, years & phrases)
+        if query and q_tok_set:
+            doc_freq: dict[str, int] = {}
+            tok_cache: dict[str, set[str]] = {}
+            for p in full_doc.passages:
+                ptoks = set(tokenize(f"{p.section_path} {p.text}"))
+                tok_cache[p.passage_id] = ptoks
+                for qt in q_tok_set:
+                    if qt in ptoks:
+                        doc_freq[qt] = doc_freq.get(qt, 0) + 1
+            n_total = max(1, len(full_doc.passages))
+            q_phrase = re.sub(r"\s+", " ", query.lower()).strip()
+
+            def _idf_score(p: Any) -> float:
+                ptoks = tok_cache.get(p.passage_id) or set(tokenize(f"{p.section_path} {p.text}"))
+                score = 0.0
+                for qt in q_tok_set & ptoks:
+                    df = doc_freq.get(qt, 1)
+                    idf = math.log((n_total - df + 0.5) / (df + 0.5) + 1.0)
+                    # Boost distinguishing numbers, years, and version strings
+                    weight = 1.6 if any(ch.isdigit() for ch in qt) else 1.0
+                    score += idf * weight
+                if len(q_phrase) >= 6 and q_phrase in (p.text or "").lower():
+                    score += 3.0
+                return score
+
+            if len(full_doc.passages) > _COMPAT_INSPECT_MAX_OUTLINE:
+                unrep_sections.sort(key=_idf_score, reverse=True)
+                remaining_tables.sort(key=_idf_score, reverse=True)
+            remaining_passages.sort(key=_idf_score, reverse=True)
+
+        for bucket in (unrep_sections, remaining_tables, remaining_passages):
+            for p in bucket:
+                if len(outline) >= _COMPAT_INSPECT_MAX_OUTLINE:
+                    break
+                if p.passage_id in seen_ids:
+                    continue
+                outline.append(_outline_entry(p))
+                seen_ids.add(p.passage_id)
             if len(outline) >= _COMPAT_INSPECT_MAX_OUTLINE:
                 break
-            if p.passage_id in seen_ids:
-                continue
-            outline.append(_outline_entry(p))
-            seen_ids.add(p.passage_id)
-        # Second pass: include distinct table continuation chunks sharing an already-covered section_path
-        for p in remaining_tables:
-            if len(outline) >= _COMPAT_INSPECT_MAX_OUTLINE:
-                break
-            if p.passage_id in seen_ids:
-                continue
-            outline.append(_outline_entry(p))
-            seen_ids.add(p.passage_id)
 
     warnings = _normalize_compat_warnings(resp.warnings, freshness=resp.freshness, url=resp.url)
     payload = _fit_inspect_response_bytes(

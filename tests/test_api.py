@@ -2948,3 +2948,158 @@ async def test_compat_inspect_ranks_overflow_slices_by_query_on_huge_docs(tmp_pa
             assert "$67,886 million" in ro.json()["content"]
     finally:
         engine.close()
+
+
+async def test_compat_inspect_retains_later_non_table_passages_in_same_section(tmp_path):
+    paras = []
+    for i in range(1, 16):
+        if i == 15:
+            paras.append(
+                "<p>Final archival note: the exact maximum retry backoff ceiling is 43200 milliseconds for batch workers.</p>"
+            )
+        else:
+            filler = " ".join(f"background detail sentence number {i} part {j}." for j in range(1, 18))
+            paras.append(f"<p>{filler}</p>")
+    html = (
+        "<html><head><title>Operations Manual</title></head><body><main>"
+        "<h1>Operations Manual</h1><h2>Worker Settings</h2>"
+        + "".join(paras)
+        + "</main></body></html>"
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"Content-Type": "text/html"}, text=html)
+
+    engine = FreshFindEngine(
+        db_path=tmp_path / "same_section.db",
+        fetcher=PageFetcher(allow_private=True, transport=httpx.MockTransport(handler)),
+    )
+    app = create_app(engine)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            ri = await client.post(
+                "/inspect",
+                json={
+                    "contract": "agent-search/1",
+                    "url": "https://docs.example.org/ops",
+                    "query": "worker settings overview",
+                    "mode": "live",
+                },
+            )
+            assert ri.status_code == 200
+            outline = ri.json()["outline"]
+            # Must retain ALL passages from the single long section (not just 1)
+            assert len(outline) >= 10
+            found_content = None
+            for s in outline:
+                ro = await client.post(
+                    "/open",
+                    json={
+                        "contract": "agent-search/1",
+                        "url": "https://docs.example.org/ops",
+                        "slice_id": s["slice_id"],
+                        "mode": "live",
+                    },
+                )
+                assert ro.status_code == 200
+                if "43200 milliseconds" in ro.json()["content"]:
+                    found_content = ro.json()["content"]
+                    break
+            assert found_content is not None
+    finally:
+        engine.close()
+
+
+async def test_compat_find_auto_historical_freshness_preserves_trust_and_inspect_forwards_role(tmp_path, monkeypatch):
+    from freshfind.fetcher import FetchResult
+    from freshfind.models import SearchCandidate
+    from freshfind import service as service_mod
+    from freshfind.main import _compute_trust, _is_historical_query
+
+    assert _is_historical_query("Boeing 2018 10-K total assets", "2026-12-27") is True
+    assert _is_historical_query("latest Boeing 10-K total assets 2025", "2026-12-27") is False
+    assert _is_historical_query("current Python 3.13 release notes", "2026-12-27") is False
+
+    old_sec_html = (
+        '<html><head><title>Boeing 2018 10-K</title>'
+        '<meta property="article:published_time" content="2019-02-08T00:00:00Z"></head>'
+        '<body><main><h1>Boeing 2018 10-K</h1>'
+        '<p>Total assets for fiscal year 2018 were $117,359 million on the consolidated balance sheet.</p>'
+        '</main></body></html>'
+    )
+    role_html = (
+        "<html><head><title>Auth Guide</title></head><body><main>"
+        "<h1>Auth Guide</h1>"
+        "<h2>API Reference Parameters</h2>"
+        "<p>OAuth token endpoint accepts client_id, code_verifier, and grant_type parameters in SDK code.</p>"
+        "<h2>Investor Revenue Overview</h2>"
+        "<p>OAuth enterprise revenue margin balance sheet growth and annual 10-K financial summary.</p>"
+        "</main></body></html>"
+    )
+
+    class FakeFetcher(PageFetcher):
+        async def fetch(self, url: str, *, etag=None, last_modified=None, client=None) -> FetchResult:
+            body = old_sec_html if "sec.gov" in url else role_html
+            return FetchResult(url=url, final_url=url, status_code=200, content_type="text/html", body=body)
+
+    async def fake_run_search(query, **kwargs):
+        return (
+            "tavily_api",
+            [SearchCandidate(url="https://www.sec.gov/boeing-2018-10k", title="Boeing 2018 10-K", rank=1, provider="tavily_api")],
+            [],
+        )
+
+    monkeypatch.setattr(service_mod, "run_search", fake_run_search)
+    engine = FreshFindEngine(db_path=tmp_path / "hist_role.db", fetcher=FakeFetcher(allow_private=True))
+    app = create_app(engine)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            rf = await client.post(
+                "/find",
+                json={
+                    "contract": "agent-search/1",
+                    "query": "Boeing 2018 10-K total assets",
+                    "freshness": None,
+                    "mode": "live",
+                },
+            )
+            assert rf.status_code == 200
+            results = rf.json()["results"]
+            assert len(results) == 1
+            # Authoritative 2018 SEC 10-K keeps high trust when query explicitly asks about 2018
+            assert results[0]["trust"] >= 0.85
+
+            ri = await client.post(
+                "/inspect",
+                json={
+                    "contract": "agent-search/1",
+                    "url": "https://example.org/auth",
+                    "query": "OAuth",
+                    "role": "investor",
+                    "mode": "live",
+                },
+            )
+            assert ri.status_code == 200
+            assert "Investor Revenue Overview" in ri.json()["outline"][0]["title"]
+    finally:
+        engine.close()
+
+
+async def test_page_fetcher_reuses_shared_ssl_context_and_fast_client_creation():
+    import ssl
+    import time
+    from freshfind.fetcher import _get_shared_ssl_context
+
+    ctx_a = _get_shared_ssl_context()
+    ctx_b = _get_shared_ssl_context()
+    assert ctx_a is ctx_b
+    assert ctx_a.check_hostname is True
+    assert ctx_a.verify_mode == ssl.CERT_REQUIRED
+
+    fetcher = PageFetcher(allow_private=True)
+    t0 = time.perf_counter()
+    for _ in range(5):
+        async with fetcher.create_client() as client:
+            assert client is not None
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.25

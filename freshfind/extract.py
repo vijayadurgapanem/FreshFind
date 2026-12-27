@@ -377,6 +377,14 @@ def _clamp_span(raw_val: object, default: int = 1, maximum: int = 50) -> int:
     return min(n, maximum)
 
 
+_YEAR_CELL_RE = re.compile(r"^(?:19|20)\d{2}$")
+_DATA_NUMBER_CELL_RE = re.compile(r"[$€£¥]|\d{1,3}(?:,\d{3})+|\d+\.\d+%?")
+_TABLE_UNIT_RE = re.compile(
+    r"\b(?:in\s+(?:thousands|millions|billions)|dollars?\s+in\s+(?:thousands|millions|billions)|usd\s+(?:thousands|millions|billions)|€\s*(?:thousands|millions|billions)|£\s*(?:thousands|millions|billions)|per\s+share|except\s+per\s+share|percentage|in\s+percent|units?:\s*\w+)\b",
+    re.IGNORECASE,
+)
+
+
 def _direct_table_rows(table: Tag) -> tuple[list[Tag], list[Tag]]:
     """Return (header_rows, body_rows) belonging directly to `table` (excluding nested tables)."""
     header_rows: list[Tag] = []
@@ -397,9 +405,33 @@ def _direct_table_rows(table: Tag) -> tuple[list[Tag], list[Tag]]:
                     body_rows.append(sub)
     if not header_rows and body_rows:
         first_cells = [c for c in body_rows[0].children if isinstance(c, Tag) and (c.name or "").lower() in ("th", "td")]
-        if first_cells and all((c.name or "").lower() == "th" for c in first_cells):
-            header_rows.append(body_rows.pop(0))
+        if first_cells:
+            cell_names = [(c.name or "").lower() for c in first_cells]
+            cell_texts = [_clean_text(c.get_text(" ", strip=True)) for c in first_cells]
+            is_all_th = all(nm == "th" for nm in cell_names)
+            is_empty_corner_th = (
+                len(first_cells) >= 2
+                and cell_texts[0] == ""
+                and all(nm == "th" for nm in cell_names[1:])
+            )
+            year_hits = sum(1 for txt in cell_texts if _YEAR_CELL_RE.match(txt))
+            has_data_numbers = any(_DATA_NUMBER_CELL_RE.search(txt) for txt in cell_texts)
+            is_year_header = len(first_cells) >= 2 and year_hits >= 2 and not has_data_numbers
+            if is_all_th or is_empty_corner_th or is_year_header:
+                header_rows.append(body_rows.pop(0))
     return header_rows, body_rows
+
+
+def _extract_table_unit_context(prev_block_text: str | None) -> str:
+    """Return short preceding unit/scale context (e.g. '(Dollars in millions)') if present."""
+    if not prev_block_text:
+        return ""
+    cleaned = _clean_text(prev_block_text)
+    if not cleaned or len(cleaned) > 140:
+        return ""
+    if _TABLE_UNIT_RE.search(cleaned):
+        return cleaned
+    return ""
 
 
 def _cell_direct_text_and_nested_tables(cell: Tag) -> tuple[str, list[Tag]]:
@@ -483,10 +515,10 @@ def _format_table_row(row: list[str]) -> str:
     return " | ".join(row)
 
 
-def _table_to_blocks(table: Tag, target_chunk_tokens: int = 180) -> list[str]:
+def _table_to_blocks(table: Tag, target_chunk_tokens: int = 180, context_caption: str = "") -> list[str]:
     """Convert an HTML table into row-aligned text blocks, splitting oversized tables on row boundaries with repeated headers."""
     caption_el = table.find("caption", recursive=False)
-    caption_text = _clean_text(caption_el.get_text(" ", strip=True)) if caption_el else ""
+    caption_text = _clean_text(caption_el.get_text(" ", strip=True)) if caption_el else _clean_text(context_caption)
     header_trs, body_trs = _direct_table_rows(table)
 
     all_trs = header_trs + body_trs
@@ -1063,7 +1095,8 @@ def extract_document(
                 heading_meta.append((level, h_text, path, len(raw_blocks)))
                 raw_blocks.append((path, h_text))
             elif name == "table":
-                for t_block in _table_to_blocks(child, target_chunk_tokens=target_chunk_tokens):
+                prev_ctx = _extract_table_unit_context(raw_blocks[-1][1] if raw_blocks else None)
+                for t_block in _table_to_blocks(child, target_chunk_tokens=target_chunk_tokens, context_caption=prev_ctx):
                     raw_blocks.append((current_path(), t_block))
             elif name == "svg":
                 svg_text = _extract_svg_text(child)
@@ -1097,7 +1130,8 @@ def extract_document(
                     if isinstance(sub, Tag):
                         sname = (sub.name or "").lower()
                         if sname == "table":
-                            for t_block in _table_to_blocks(sub, target_chunk_tokens=target_chunk_tokens):
+                            fig_ctx = fig_caps[0] if fig_caps else _extract_table_unit_context(raw_blocks[-1][1] if raw_blocks else None)
+                            for t_block in _table_to_blocks(sub, target_chunk_tokens=target_chunk_tokens, context_caption=fig_ctx):
                                 raw_blocks.append((current_path(), t_block))
                         elif sname == "svg":
                             svg_text = _extract_svg_text(sub)
@@ -1338,8 +1372,11 @@ _OFFICIAL_HOST_EXACT = frozenset(
     {
         "sec.gov", "www.sec.gov",
         "rfc-editor.org", "www.rfc-editor.org",
-        "datatracker.ietf.org",
+        "datatracker.ietf.org", "ietf.org", "www.ietf.org",
         "iana.org", "www.iana.org",
+        "w3.org", "www.w3.org",
+        "unicode.org", "www.unicode.org",
+        "iso.org", "www.iso.org",
         "postgresql.org", "www.postgresql.org",
         "python.org", "www.python.org", "peps.python.org",
         "go.dev",
@@ -1351,6 +1388,20 @@ _OFFICIAL_HOST_EXACT = frozenset(
         "loc.gov", "tile.loc.gov",
         "nps.gov", "www.nps.gov",
         "nasa.gov", "science.nasa.gov",
+        "arxiv.org", "nature.com", "www.nature.com", "science.org", "www.science.org",
+        "who.int", "www.who.int",
+        "un.org", "www.un.org",
+        "worldbank.org", "data.worldbank.org",
+        "oecd.org", "www.oecd.org",
+        "statcan.gc.ca", "www12.statcan.gc.ca", "www150.statcan.gc.ca",
+        "ons.gov.uk", "www.ons.gov.uk",
+        "ec.europa.eu",
+        "olympics.com", "www.olympics.com",
+        "fifa.com", "www.fifa.com",
+        "uefa.com", "www.uefa.com",
+        "worldathletics.org", "www.worldathletics.org",
+        "wikipedia.org", "en.wikipedia.org",
+        "britannica.com", "www.britannica.com",
     }
 )
 _OFFICIAL_PATH_MARKERS = ("/docs/", "/documentation/", "/reference/", "/library/", "/manual/", "/spec/", "/api/")
@@ -1391,6 +1442,40 @@ _ROLE_KEYWORDS: dict[str, tuple[str, ...]] = {
     "legal": ("terms", "privacy", "policy", "compliance", "gdpr", "hipaa", "soc2", "license", "legal", "sla", "audit", "retention", "security"),
     "compliance": ("terms", "privacy", "policy", "compliance", "gdpr", "hipaa", "soc2", "audit", "retention", "security", "sla"),
     "researcher": ("paper", "benchmark", "evaluation", "method", "methodology", "dataset", "results", "specification", "spec", "protocol", "reference"),
+    "architect": ("architecture", "design", "system", "scale", "scalability", "latency", "throughput", "consistency", "partition", "migration", "tradeoff", "pattern", "spec", "diagram"),
+    "designer": ("ui", "ux", "layout", "accessibility", "typography", "color", "component", "pattern", "wireframe", "responsive", "theme"),
+    "ux": ("ui", "ux", "usability", "accessibility", "interaction", "layout", "research", "journey", "component", "flow"),
+    "product": ("roadmap", "feature", "features", "pricing", "metrics", "overview", "comparison", "summary", "users", "adoption", "launch", "release"),
+    "pm": ("roadmap", "feature", "features", "pricing", "metrics", "overview", "comparison", "summary", "users", "adoption", "launch", "release"),
+    "founder": ("pricing", "cost", "plan", "plans", "enterprise", "overview", "roi", "benchmark", "security", "compliance", "support"),
+    "ceo": ("pricing", "cost", "overview", "summary", "revenue", "growth", "enterprise", "roi", "strategy", "risk", "compliance"),
+    "cfo": ("revenue", "cost", "pricing", "margin", "profit", "balance", "assets", "liabilities", "cash", "billing", "audit", "10-k", "annual"),
+    "cto": ("architecture", "security", "scale", "latency", "sla", "reliability", "migration", "benchmark", "spec", "deployment", "compliance"),
+    "investor": ("revenue", "earnings", "profit", "assets", "liabilities", "balance", "10-k", "annual", "report", "growth", "margin", "cash", "guidance", "share"),
+    "trader": ("price", "volume", "earnings", "guidance", "yield", "rate", "quarter", "growth", "market", "report"),
+    "auditor": ("audit", "compliance", "control", "controls", "soc2", "iso", "gdpr", "retention", "log", "logs", "policy", "10-k", "financial"),
+    "accountant": ("revenue", "assets", "liabilities", "depreciation", "goodwill", "inventory", "balance", "sheet", "tax", "gaap", "10-k", "audit"),
+    "lawyer": ("terms", "privacy", "policy", "compliance", "gdpr", "hipaa", "license", "liability", "legal", "statute", "court", "ruling", "regulation"),
+    "attorney": ("terms", "privacy", "policy", "compliance", "gdpr", "hipaa", "license", "liability", "legal", "statute", "court", "ruling", "regulation"),
+    "journalist": ("report", "source", "statement", "timeline", "date", "official", "announcement", "press", "release", "data", "statistics", "records"),
+    "reporter": ("report", "source", "statement", "timeline", "date", "official", "announcement", "press", "release", "data", "statistics", "records"),
+    "editor": ("style", "grammar", "citation", "source", "reference", "fact", "summary", "headline", "accuracy"),
+    "teacher": ("introduction", "overview", "basics", "example", "examples", "guide", "tutorial", "lesson", "definition", "summary", "explanation"),
+    "professor": ("paper", "methodology", "theorem", "proof", "study", "dataset", "citation", "specification", "history", "primary"),
+    "educator": ("introduction", "overview", "basics", "example", "examples", "guide", "tutorial", "definition", "summary", "explanation"),
+    "newcomer": ("quickstart", "getting", "started", "tutorial", "introduction", "intro", "overview", "basics", "guide", "first", "steps", "walkthrough"),
+    "novice": ("quickstart", "getting", "started", "tutorial", "introduction", "intro", "overview", "basics", "guide", "first", "steps", "simple"),
+    "operator": ("deploy", "deployment", "monitoring", "metrics", "timeout", "retry", "cluster", "health", "audit", "sla", "limit", "runbook", "upgrade"),
+    "sysadmin": ("install", "config", "configuration", "deploy", "upgrade", "backup", "service", "linux", "permission", "permissions", "log", "logs", "network"),
+    "support": ("troubleshooting", "error", "errors", "faq", "fix", "issue", "status", "guide", "steps", "workaround", "contact", "help"),
+    "maintainer": ("changelog", "release", "breaking", "migration", "deprecation", "issue", "test", "tests", "spec", "compatibility", "version"),
+    "contributor": ("contributing", "setup", "build", "test", "tests", "architecture", "issue", "style", "guidelines", "repository"),
+    "patient": ("symptoms", "treatment", "side", "effects", "dosage", "safety", "warning", "overview", "causes", "when", "doctor"),
+    "doctor": ("clinical", "trial", "diagnosis", "dosage", "contraindications", "efficacy", "guideline", "study", "protocol", "adverse"),
+    "clinician": ("clinical", "trial", "diagnosis", "dosage", "contraindications", "efficacy", "guideline", "study", "protocol", "adverse"),
+    "traveler": ("schedule", "hours", "fare", "price", "ticket", "tickets", "location", "map", "route", "weekend", "directions", "parking", "visa"),
+    "consumer": ("price", "cost", "review", "reviews", "warranty", "return", "specs", "comparison", "features", "support", "safety"),
+    "shopper": ("price", "cost", "review", "reviews", "warranty", "return", "specs", "comparison", "features", "shipping", "availability"),
 }
 
 
@@ -1414,7 +1499,12 @@ def _canonical_doc_mirror_info(url: str) -> tuple[str, str | None]:
     return f"{host}{canonical_path}", locale
 
 
-def _role_multiplier(role: str | None, heading_tokens: set[str], text_tokens: set[str]) -> float:
+def _role_multiplier(
+    role: str | None,
+    heading_tokens: set[str],
+    text_tokens: set[str],
+    url_path_tokens: set[str] | None = None,
+) -> float:
     if not role or not role.strip():
         return 1.0
     r_tokens = set(tokenize(role))
@@ -1424,11 +1514,12 @@ def _role_multiplier(role: str | None, heading_tokens: set[str], text_tokens: se
     for rt in r_tokens:
         target_kw.update(_ROLE_KEYWORDS.get(rt, ()))
     heading_hits = len(heading_tokens & target_kw)
+    path_hits = len((url_path_tokens or set()) & target_kw)
     body_hits = len((text_tokens & target_kw) - heading_tokens)
-    weighted = heading_hits * 1.5 + body_hits * 0.6
+    weighted = heading_hits * 1.8 + path_hits * 1.5 + body_hits * 0.65
     if weighted <= 0:
         return 1.0
-    return 1.0 + min(0.24, weighted * 0.045)
+    return 1.0 + min(0.42, weighted * 0.065)
 
 
 def _authority_multiplier(url: str, q_tokens: set[str]) -> float:
@@ -1461,6 +1552,10 @@ _MONTH_MAP = {
     "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
 }
 _INLINE_ISO_DATE_RE = re.compile(r"\b((?:19|20)\d{2}-\d{2}-\d{2})\b")
+_INLINE_LONG_DATE_RE = re.compile(
+    r"\b(?:(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(\d{1,2}),?\s+((?:19|20)\d{2})|(\d{1,2})\s+(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+((?:19|20)\d{2}))\b",
+    re.IGNORECASE,
+)
 _EOL_DATE_CONTEXT_RE = re.compile(
     r"(?:end[\s-]of[\s-]life|\beol\b|support\s+(?:ends?|ended|until)|security\s+(?:support|fixes|updates)\s+until|expir(?:es|ed|ation)|deprecated\s+(?:on|since)|sunset(?:s|ted)?|retires?|retired\s+on|discontinued\s+on|until)\s*[:\-]?\s*(?:on\s+)?$",
     re.IGNORECASE,
@@ -1484,11 +1579,11 @@ _AS_OF_LONG_RE = re.compile(
     re.IGNORECASE,
 )
 _PREV_RELEASE_RE = re.compile(
-    r"\b(?:previous\s+to\s+(?:the\s+)?(?:newest|latest)|(?:edition|release|version|series)\s+before\s+the\s+most\s+recent|second[\s-](?:newest|latest)|penultimate\s+(?:release|version|edition))\b",
+    r"\b(?:previous\s+to\s+(?:the\s+)?(?:newest|latest|current)|(?:edition|release|version|series)\s+before\s+the\s+(?:most\s+recent|current|latest)|second[\s-](?:newest|latest)|penultimate\s+(?:release|version|edition))\b",
     re.IGNORECASE,
 )
 _LATEST_RELEASE_RE = re.compile(
-    r"\b(?:newest|latest|most\s+recent)\b",
+    r"\b(?:newest|latest|most\s+recent|current(?:ly)?|as\s+of\s+today)\b",
     re.IGNORECASE,
 )
 _RELEASE_TOPIC_RE = re.compile(
@@ -1550,6 +1645,24 @@ def _extract_inline_release_info(text: str) -> tuple[list[str], tuple[int, int, 
         if _EOL_DATE_CONTEXT_RE.search(prefix):
             continue
         release_dates.append(d_str)
+    for m in _INLINE_LONG_DATE_RE.finditer(src):
+        if m.group(1):
+            month = _MONTH_MAP.get(m.group(1).lower())
+            day, year = int(m.group(2)), int(m.group(3))
+        else:
+            day = int(m.group(4))
+            month = _MONTH_MAP.get(m.group(5).lower())
+            year = int(m.group(6))
+        if month is None:
+            continue
+        iso = _valid_iso_date(year, month, day)
+        if iso is None or iso in release_dates:
+            continue
+        line_start = src.rfind("\n", 0, m.start()) + 1
+        prefix = src[max(line_start, m.start() - 45) : m.start()]
+        if _EOL_DATE_CONTEXT_RE.search(prefix):
+            continue
+        release_dates.append(iso)
 
     versions: list[tuple[int, int, int]] = []
     for m in _INLINE_PREFIXED_VER_RE.finditer(src):
@@ -1814,7 +1927,8 @@ def rank_passages(
             if p.freshness.is_likely_outdated and not q_versions:
                 freshness_mult *= 0.55
 
-        role_mult = _role_multiplier(role, heading_tokens, set(dt)) if base_score > 0 else 1.0
+        url_path_tokens = set(tokenize(urlparse(p.url).path)) if role else None
+        role_mult = _role_multiplier(role, heading_tokens, set(dt), url_path_tokens=url_path_tokens) if base_score > 0 else 1.0
         authority_mult = _authority_multiplier(p.url, q_token_set) if base_score > 0 else 1.0
         mirror_mult = 1.0
         if (
@@ -2052,6 +2166,46 @@ def select_within_budget(
                 break
         selected.sort(key=lambda x: (x.score, x.bm25_score, x.freshness_score), reverse=True)
         return selected
+
+    # Multi-hop complementary coverage: only when a query has 5+ distinct tokens and the #1 passage
+    # leaves at least 2 meaningful tokens uncovered, reserve the strongest distinct-URL passage(s)
+    # that genuinely cover those missing aspects before filling remaining slots by score.
+    q_unique = list(dict.fromkeys(tokenize(query))) if query else []
+    if len(q_unique) >= 5 and passages and passages[0].score >= min_score:
+        if _try_add(0, passages[0], allow_truncate=True):
+            q_set = set(q_unique)
+            covered = q_set & set(tokenize(f"{selected[0].title} {selected[0].section_path} {selected[0].text}"))
+            uncovered = q_set - covered
+            top_score = selected[0].score
+            if len(uncovered) >= 2:
+                # Up to 2 complementary picks from distinct URLs with solid relevance
+                for _ in range(2):
+                    if not uncovered or used_tokens >= token_budget:
+                        break
+                    best_idx: int | None = None
+                    best_gain = 0
+                    best_sc = 0.0
+                    min_comp_score = max(min_score, top_score * 0.35)
+                    for idx, p in enumerate(passages):
+                        if idx in selected_ids or p.score < min_comp_score:
+                            continue
+                        if per_page[_dedup_url_key(p.url)] >= max_per_page:
+                            continue
+                        if _dedup_url_key(p.url) in per_page:
+                            continue
+                        p_toks = set(tokenize(f"{p.title} {p.section_path} {p.text}"))
+                        gain = len(uncovered & p_toks)
+                        if gain > best_gain or (gain == best_gain and gain > 0 and p.score > best_sc):
+                            best_gain = gain
+                            best_sc = p.score
+                            best_idx = idx
+                    if best_idx is None or best_gain < 2:
+                        break
+                    if _try_add(best_idx, passages[best_idx], allow_truncate=False):
+                        p_added = selected[-1]
+                        uncovered -= set(tokenize(f"{p_added.title} {p_added.section_path} {p_added.text}"))
+                    else:
+                        break
 
     for idx, p in enumerate(passages):
         if p.score < min_score and selected:

@@ -1279,3 +1279,180 @@ def test_rank_passages_primary_sources_low_trust_and_tabular_boost():
     ranked = rank_passages([chegg, official], "Boeing FY2018 10-K balance sheet property plant equipment")
     assert ranked[0].passage_id == "p_off"
     assert ranked[0].score > ranked[1].score
+
+
+def test_extract_table_empty_corner_th_year_header_and_unit_context():
+    rows_html = "".join(
+        f"<tr><td>Operating Line Item {i} with detailed financial description</td><td>{1000 + i}</td><td>{900 + i}</td></tr>"
+        for i in range(1, 22)
+    )
+    html = f"""
+    <html><head><title>Annual Report</title></head><body><main>
+      <h1>Consolidated Statements</h1>
+      <p>(Dollars in millions)</p>
+      <table>
+        <tbody>
+          <tr><td></td><th>2021</th><th>2020</th></tr>
+          {rows_html}
+        </tbody>
+      </table>
+      <h2>Historical Summary</h2>
+      <table>
+        <tbody>
+          <tr><td>Metric</td><td>2018</td><td>2017</td></tr>
+          {rows_html}
+        </tbody>
+      </table>
+    </main></body></html>
+    """
+    doc = extract_document("https://www.sec.gov/filing.htm", html, target_chunk_tokens=110)
+    corner_chunks = [p for p in doc.passages if "Operating Line Item" in p.text and "2021" in p.text]
+    assert len(corner_chunks) >= 2
+    assert all("Dollars in millions" in p.text for p in corner_chunks)
+    assert all("2021 | 2020" in p.text for p in corner_chunks)
+
+    year_chunks = [p for p in doc.passages if "Historical Summary" in p.section_path and "Operating Line Item" in p.text]
+    assert len(year_chunks) >= 2
+    assert all("Metric | 2018 | 2017" in p.text for p in year_chunks)
+
+
+def test_rank_passages_current_release_and_long_english_dates():
+    from freshfind.models import Passage
+
+    older = Passage(
+        passage_id="p_old",
+        url="https://go.dev/doc/devel/release",
+        title="Go Release History",
+        section_path="Go 1.21",
+        text="Go 1.21.0 was released on August 8, 2023 with profile-guided optimization support.",
+        char_start=0,
+        char_end=84,
+        token_estimate=18,
+    )
+    newer = Passage(
+        passage_id="p_new",
+        url="https://go.dev/doc/devel/release",
+        title="Go Release History",
+        section_path="Go 1.23",
+        text="Go 1.23.0 was released on August 13, 2024 with range-over-function iterators support.",
+        char_start=85,
+        char_end=170,
+        token_estimate=18,
+    )
+    ranked = rank_passages([older, newer], "What is the current stable release of Go?")
+    assert ranked[0].passage_id == "p_new"
+
+    # Evergreen query must NOT trigger inline release bonus
+    evergreen_old = Passage(
+        passage_id="e_old",
+        url="https://go.dev/doc/devel/release",
+        title="Go Release History",
+        section_path="Compiler",
+        text="Go 1.21.0 was released on August 8, 2023 and explains how Go compiles binaries.",
+        char_start=0,
+        char_end=79,
+        token_estimate=17,
+    )
+    evergreen_new = Passage(
+        passage_id="e_new",
+        url="https://go.dev/doc/devel/release",
+        title="Go Release History",
+        section_path="Compiler",
+        text="Go 1.23.0 was released on August 13, 2024 with standard library timer updates.",
+        char_start=80,
+        char_end=158,
+        token_estimate=16,
+    )
+    ev_ranked = rank_passages([evergreen_new, evergreen_old], "how Go compiles binaries")
+    assert ev_ranked[0].passage_id == "e_old"
+
+
+def test_rank_passages_role_url_path_and_extended_roles():
+    from freshfind.models import Passage
+
+    quickstart = Passage(
+        passage_id="p_qs",
+        url="https://example.org/docs/quickstart",
+        title="Widget Docs",
+        section_path="Widget Overview",
+        text="Configure widget authentication and start building with our step by step basics walkthrough.",
+        char_start=0,
+        char_end=92,
+        token_estimate=16,
+    )
+    investor_page = Passage(
+        passage_id="p_inv",
+        url="https://example.org/investor/annual-report",
+        title="Widget Docs",
+        section_path="Widget Overview",
+        text="Widget authentication drove enterprise revenue growth, operating margin, and strong balance sheet cash.",
+        char_start=0,
+        char_end=103,
+        token_estimate=17,
+    )
+    r_newcomer = rank_passages([investor_page, quickstart], "widget authentication", role="newcomer")
+    assert r_newcomer[0].passage_id == "p_qs"
+    r_investor = rank_passages([quickstart, investor_page], "widget authentication", role="investor")
+    assert r_investor[0].passage_id == "p_inv"
+
+
+def test_select_within_budget_multihop_complementary_coverage():
+    from freshfind.extract import select_within_budget
+    from freshfind.models import Passage
+
+    hop1_a = Passage(
+        passage_id="h1a",
+        url="https://example.org/nobel-2022",
+        title="Nobel Prize Physics 2022",
+        section_path="Laureates",
+        text="Alain Aspect won the 2022 Nobel Prize in Physics for entangled photon experiments.",
+        char_start=0,
+        char_end=82,
+        token_estimate=18,
+        score=5.0,
+    )
+    hop1_b = Passage(
+        passage_id="h1b",
+        url="https://example.org/nobel-summary",
+        title="Nobel Physics 2022 Summary",
+        section_path="Summary",
+        text="Summary of the 2022 Nobel Prize in Physics awarded for quantum Bell inequalities.",
+        char_start=0,
+        char_end=81,
+        token_estimate=18,
+        score=4.5,
+    )
+    hop2 = Passage(
+        passage_id="h2",
+        url="https://example.edu/aspect-bio",
+        title="Alain Aspect Biography",
+        section_path="Early Life",
+        text="Born in Agen, France, Aspect completed his doctorate and taught at university campus in Orsay.",
+        char_start=0,
+        char_end=94,
+        token_estimate=20,
+        score=2.5,
+    )
+    selected = select_within_budget(
+        [hop1_a, hop1_b, hop2],
+        token_budget=40,
+        max_per_page=1,
+        query="2022 Nobel Prize physics winner Agen university",
+    )
+    ids = [p.passage_id for p in selected]
+    assert ids[0] == "h1a"
+    assert "h2" in ids
+
+
+def test_authority_multiplier_primary_reference_hosts():
+    from freshfind.extract import _authority_multiplier
+
+    q_toks = {"population", "census", "canada"}
+    statcan = _authority_multiplier("https://www12.statcan.gc.ca/census-recensement/2021/", q_toks)
+    w3 = _authority_multiplier("https://www.w3.org/TR/WCAG22/", {"wcag"})
+    olympics = _authority_multiplier("https://www.olympics.com/en/olympic-games/tokyo-2020", {"olympics"})
+    chegg = _authority_multiplier("https://www.chegg.com/homework-help/canada-census", q_toks)
+    assert statcan > 1.05
+    assert w3 > 1.05
+    assert olympics > 1.05
+    assert chegg < 0.80

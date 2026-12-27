@@ -9,9 +9,23 @@ import os
 import re
 import socket
 from dataclasses import dataclass, field
+from functools import lru_cache
+import ssl
 from urllib.parse import urlparse
 
 import httpx
+
+try:
+    import certifi
+except ImportError:  # pragma: no cover - certifi ships with httpx
+    certifi = None  # type: ignore[assignment]
+
+
+@lru_cache(maxsize=1)
+def _get_shared_ssl_context() -> ssl.SSLContext:
+    """Build and cache a single verified SSLContext so client pooling avoids reloading CA bundles per request."""
+    cafile = certifi.where() if certifi is not None else None
+    return ssl.create_default_context(cafile=cafile)
 
 DEFAULT_USER_AGENT = (
     os.environ.get("FRESHFIND_USER_AGENT")
@@ -173,16 +187,21 @@ class PageFetcher:
         self.max_bytes = max_bytes
         self.allow_private = allow_private
         self._transport = transport
+        # Pre-warm the verified CA trust store at initialization instead of inside timed /find requests
+        self._ssl_context = _get_shared_ssl_context() if transport is None else None
 
     def create_client(self) -> httpx.AsyncClient:
         """Create a reusable pooled AsyncClient for batch fetches."""
-        return httpx.AsyncClient(
-            timeout=self.timeout,
-            follow_redirects=True,
-            max_redirects=5,
-            limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
-            transport=self._transport,
-        )
+        kwargs: dict[str, object] = {
+            "timeout": self.timeout,
+            "follow_redirects": True,
+            "max_redirects": 5,
+            "limits": httpx.Limits(max_connections=16, max_keepalive_connections=8),
+            "transport": self._transport,
+        }
+        if self._transport is None:
+            kwargs["verify"] = getattr(self, "_ssl_context", None) or _get_shared_ssl_context()
+        return httpx.AsyncClient(**kwargs)  # type: ignore[arg-type]
 
     async def _stream_with_client(
         self,

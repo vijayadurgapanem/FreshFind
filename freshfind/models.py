@@ -240,6 +240,8 @@ class OpenRequest(BaseModel):
     max_tokens: int = Field(default=800, ge=50, le=8000)
     check_drift: bool = True
     force_refresh: bool = False
+    prefer_fresh: bool = True
+    role: str | None = None
     mode: Literal["auto", "live", "corpus"] = "auto"
     corpus_dir: str | None = None
     reference_date: str | None = None
