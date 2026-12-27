@@ -9,12 +9,14 @@ import re
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import math
+from pathlib import Path
 from typing import Any, AsyncIterator, Literal
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 
 from . import __version__
@@ -32,6 +34,7 @@ from .models import (
 from .service import FreshFindEngine, URLNotFoundError, _url_origin
 
 AGENT_SEARCH_CONTRACT = "agent-search/1"
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
 _VALID_MODES = ("auto", "live", "corpus")
 _SLICE_ID_RE = re.compile(r"^(p_[0-9a-f]+):(\d+):(\d+)$")
 _DATE_YMD_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})")
@@ -766,6 +769,13 @@ def create_app(engine: FreshFindEngine | None = None) -> FastAPI:
     )
     if not owns_engine:
         app.state.engine = engine
+
+    if _STATIC_DIR.is_dir():
+        app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
+
+        @app.get("/", include_in_schema=False)
+        async def serve_frontend() -> FileResponse:
+            return FileResponse(_STATIC_DIR / "index.html", media_type="text/html; charset=utf-8")
 
     @app.get("/health", response_model=HealthResponse)
     async def health() -> HealthResponse:

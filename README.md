@@ -36,7 +36,8 @@ FreshFind exposes both its **native API** and an **`agent-search/1` compatibilit
 
 ```text
 freshfind/
-  main.py       FastAPI server & agent-search/1 adapter (/health, /find, /inspect, /open)
+  main.py       FastAPI server, static UI hosting & agent-search/1 adapter (/ , /health, /find, /inspect, /open)
+  static/       Zero-dependency HTML/CSS/vanilla-JS research workbench (index.html, styles.css, app.js)
   service.py    FreshFindEngine orchestration (budgets, caching, fetching, ranking)
   models.py     Pydantic v2 schemas for requests, responses, passages, and telemetry
   cache.py      Thread-safe SQLite WAL cache and snapshot history
@@ -73,7 +74,21 @@ python3 -m venv .venv
 ./.venv/bin/python -m uvicorn freshfind.main:app --host 127.0.0.1 --port 8787
 ```
 
-Interactive OpenAPI docs are available at `http://127.0.0.1:8787/docs`.
+Open the **FreshFind Web UI** in your browser at:
+
+- `http://127.0.0.1:8787/` (same-origin research workbench: search, source inspection, exact slice viewer, claim verification, page/drift viewer, and live backend health status)
+- `http://127.0.0.1:8787/docs` (interactive OpenAPI documentation)
+
+### Using the Frontend
+
+1. Start the server with the command above and open `http://127.0.0.1:8787/`.
+2. Check the **status pill** in the top-right header (`GET /health`) for version, cached page count, corpus availability, and configured providers.
+3. Enter a query (or click one of the **offline corpus** sample chips to test without external API calls or Tavily credits), optionally adjust **Mode** (`Auto`, `Live Web`, `Local Corpus`), **Role**, **Freshness**, and **Results**, and click **Search** (`POST /find`).
+4. On any result card:
+   - Click **Inspect Outline** to load document sections, tables, charts, freshness signals, and openable slices (`POST /inspect`), then click any slice to view the exact content (`POST /open`).
+   - Click **Verify Claim** to run native claim verification (`POST /inspect`) with verdicts, verbatim quotes, and conflict detection.
+   - Click **Page & Drift** to open full passages and snapshot/cross-URL drift comparison (`POST /open`).
+5. Keyboard shortcuts: `/` focuses search, `Esc` closes the status popover or mobile explorer drawer.
 
 ## Environment Variables
 
@@ -194,7 +209,7 @@ Retrieves the exact passage content for a `slice_id` returned by `/inspect`.
 .\.venv\Scripts\python.exe -m pytest -v
 ```
 
-Latest verified test suite result: **60 passed** (covering extraction, tables/charts/code blocks, freshness and drift, claim verification, prompt-injection and locked-page detection, SSRF/NAT64 protection, Tavily/fallback handling, caching, ranking, quality filtering, budgets, `agent-search/1` compatibility, and native API endpoints).
+Latest verified test suite result: **90 passed** (covering extraction, tables/charts/code blocks, freshness and drift, claim verification, prompt-injection and locked-page detection, SSRF/NAT64 protection, Tavily/fallback handling, caching, ranking, quality filtering, budgets, `agent-search/1` compatibility, native API endpoints, and same-origin frontend integration).
 
 ## Known Limitations
 

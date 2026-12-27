@@ -3103,3 +3103,77 @@ async def test_page_fetcher_reuses_shared_ssl_context_and_fast_client_creation()
             assert client is not None
     elapsed = time.perf_counter() - t0
     assert elapsed < 0.25
+
+
+async def test_frontend_served_same_origin_and_end_to_end_corpus_flow(test_engine):
+    app = create_app(test_engine)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        # 1. Frontend shell and static assets load on the same origin
+        r_index = await client.get("/")
+        assert r_index.status_code == 200
+        assert "text/html" in r_index.headers.get("content-type", "")
+        assert "FreshFind" in r_index.text
+        assert "/static/styles.css" in r_index.text
+        assert "/static/app.js" in r_index.text
+
+        r_css = await client.get("/static/styles.css")
+        assert r_css.status_code == 200
+        assert "text/css" in r_css.headers.get("content-type", "")
+
+        r_js = await client.get("/static/app.js")
+        assert r_js.status_code == 200
+        assert "javascript" in r_js.headers.get("content-type", "")
+
+        # 2. Health endpoint matches fields read by frontend
+        r_health = await client.get("/health")
+        assert r_health.status_code == 200
+        health = r_health.json()
+        for key in ("status", "version", "cache_pages", "cache_snapshots", "corpus_available", "corpus_docs", "default_mode", "providers_configured"):
+            assert key in health
+
+        # 3. Search -> Inspect outline -> Open slice (offline corpus, zero Tavily calls)
+        r_find = await client.post(
+            "/find",
+            json={
+                "contract": "agent-search/1",
+                "query": "PyRuntime v4.1 default HTTP timeout",
+                "mode": "corpus",
+                "role": "developer",
+                "freshness": "latest",
+                "max_results": 5,
+            },
+        )
+        assert r_find.status_code == 200
+        results = r_find.json()["results"]
+        assert len(results) >= 1
+        top = results[0]
+        assert "url" in top and "trust" in top and "why" in top
+
+        r_inspect = await client.post(
+            "/inspect",
+            json={"contract": "agent-search/1", "url": top["url"], "query": "timeout", "mode": "corpus"},
+        )
+        assert r_inspect.status_code == 200
+        outline = r_inspect.json()["outline"]
+        assert len(outline) >= 1
+
+        r_open = await client.post(
+            "/open",
+            json={"contract": "agent-search/1", "url": top["url"], "slice_id": outline[0]["slice_id"], "mode": "corpus"},
+        )
+        assert r_open.status_code == 200
+        assert isinstance(r_open.json()["content"], str) and r_open.json()["content"]
+
+        # 4. Native claim verification endpoint used by Verify Claim tab
+        r_verify = await client.post(
+            "/inspect",
+            json={
+                "claim": "The default HTTP timeout in PyRuntime v4.1 is 90 seconds.",
+                "urls": ["https://docs.pyruntime.org/v4.1/config"],
+                "mode": "corpus",
+            },
+        )
+        assert r_verify.status_code == 200
+        vdata = r_verify.json()
+        assert vdata["verdict"] in ("supported", "partially_supported", "contradicted", "unsupported")
+        assert isinstance(vdata["evidence"], list)
