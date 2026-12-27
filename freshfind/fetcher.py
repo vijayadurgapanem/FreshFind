@@ -3,16 +3,56 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import ipaddress
+import os
+import re
 import socket
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
 import httpx
 
-DEFAULT_USER_AGENT = "FreshFind/0.1 (HackTheFlame2.0; +https://github.com/freshfind)"
-MAX_BYTES = 2 * 1024 * 1024  # 2 MB cap keeps RAM footprint small on 6 GB machines
+DEFAULT_USER_AGENT = (
+    os.environ.get("FRESHFIND_USER_AGENT")
+    or "FreshFind/0.1 (HackTheFlame2.0; +https://github.com/freshfind)"
+).strip()
+MAX_BYTES = 4 * 1024 * 1024  # 4 MB cap handles large HTML filings/RFCs while keeping RAM bounded
 _NAT64_WELL_KNOWN_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")
+_META_CHARSET_RE = re.compile(rb'<meta\b[^>]*\bcharset\s*=\s*["\']?\s*([A-Za-z0-9._-]+)', re.IGNORECASE)
+_META_HTTP_EQUIV_RE = re.compile(
+    rb'<meta\b[^>]*http-equiv\s*=\s*["\']?content-type["\']?[^>]*content\s*=\s*["\'][^"\']*charset\s*=\s*([A-Za-z0-9._-]+)',
+    re.IGNORECASE,
+)
+
+
+def _sniff_html_charset(raw: bytes) -> str | None:
+    """Detect declared HTML <meta charset> from the leading bytes when HTTP header omits charset."""
+    head = raw[:2048]
+    m = _META_CHARSET_RE.search(head) or _META_HTTP_EQUIV_RE.search(head)
+    if not m:
+        return None
+    candidate = m.group(1).decode("ascii", errors="ignore").strip().lower()
+    if not candidate:
+        return None
+    try:
+        codecs.lookup(candidate)
+    except LookupError:
+        return None
+    return candidate
+
+
+def _decode_bytes_safely(raw: bytes, encoding: str, *, truncated: bool) -> str:
+    enc = (encoding or "utf-8").strip().lower()
+    try:
+        codecs.lookup(enc)
+    except LookupError:
+        enc = "utf-8"
+    if truncated and enc in ("utf-8", "utf8"):
+        # Avoid U+FFFD from slicing mid-character at the byte cap
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        return decoder.decode(raw, final=False)
+    return raw.decode(enc, errors="replace")
 
 _BINARY_MEDIA_PREFIXES = ("image/", "audio/", "video/", "font/")
 _BINARY_MEDIA_TYPES = frozenset(
@@ -178,6 +218,7 @@ class PageFetcher:
                 )
             chunks: list[bytes] = []
             total = 0
+            truncated = False
             sniffed = False
             async for chunk in resp.aiter_bytes():
                 if not sniffed and chunk:
@@ -198,11 +239,17 @@ class PageFetcher:
                     remaining = self.max_bytes - (total - len(chunk))
                     if remaining > 0:
                         chunks.append(chunk[:remaining])
+                    truncated = True
                     break
                 chunks.append(chunk)
             raw = b"".join(chunks)
-            encoding = resp.encoding or "utf-8"
-            text = raw.decode(encoding, errors="replace")
+            if resp.charset_encoding:
+                encoding = resp.charset_encoding
+            elif "html" in _media_type(content_type) or not _media_type(content_type):
+                encoding = _sniff_html_charset(raw) or "utf-8"
+            else:
+                encoding = resp.encoding or "utf-8"
+            text = _decode_bytes_safely(raw, encoding, truncated=truncated)
             return FetchResult(
                 url=url,
                 final_url=str(resp.url),
@@ -231,6 +278,7 @@ class PageFetcher:
         req_headers = {
             "User-Agent": DEFAULT_USER_AGENT,
             "Accept": "text/html,application/xhtml+xml,text/plain,text/markdown;q=0.9,*/*;q=0.5",
+            "Accept-Language": "en-US,en;q=0.9",
         }
         if etag:
             req_headers["If-None-Match"] = etag

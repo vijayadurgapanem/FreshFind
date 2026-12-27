@@ -164,11 +164,19 @@ def _normalize_compat_warnings(
     return out
 
 
+def _json_response(content: dict[str, Any], *, status_code: int = 200) -> JSONResponse:
+    return JSONResponse(
+        content=content,
+        status_code=status_code,
+        media_type="application/json; charset=utf-8",
+    )
+
+
 def _error_response(status_code: int, code: str, message: str) -> JSONResponse:
     safe_code = code if code in _ALLOWED_ERROR_CODES else "internal"
-    return JSONResponse(
+    return _json_response(
+        {"error": {"code": safe_code, "message": str(message)}},
         status_code=status_code,
-        content={"error": {"code": safe_code, "message": str(message)}},
     )
 
 
@@ -429,7 +437,7 @@ async def _compat_find(engine: FreshFindEngine, body: dict[str, Any]) -> JSONRes
             "warnings": _normalize_compat_warnings(resp.warnings),
         }
     )
-    return JSONResponse(content=payload)
+    return _json_response(payload)
 
 
 def _fit_inspect_response_bytes(payload: dict[str, Any], limit: int = _INSPECT_MAX_BYTES) -> dict[str, Any]:
@@ -535,19 +543,32 @@ async def _compat_inspect(engine: FreshFindEngine, body: dict[str, Any]) -> JSON
     )
     if cached is not None and len(outline) < _COMPAT_INSPECT_MAX_OUTLINE:
         full_doc = engine._doc_from_cached(cached)
+        q_tok_set = set(tokenize(query)) if query else set()
         # First pass: keep every unrepresented section so long tables cannot starve later sections
+        unrep_sections: list[Any] = []
         remaining_tables: list[Any] = []
         for p in full_doc.passages:
+            if p.passage_id in seen_ids:
+                continue
+            if query is None or p.section_path not in covered_sections:
+                unrep_sections.append(p)
+                covered_sections.add(p.section_path)
+            elif _classify_slice_kind(p.text) == "table":
+                remaining_tables.append(p)
+        # On oversized documents (> 200 slices), order unrepresented sections and continuation tables
+        # by query token overlap so the most relevant slices survive the 200-slice cap.
+        if query and len(full_doc.passages) > _COMPAT_INSPECT_MAX_OUTLINE and q_tok_set:
+            def _q_overlap(p: Any) -> int:
+                return len(q_tok_set & set(tokenize(f"{p.section_path} {p.text}")))
+            unrep_sections.sort(key=_q_overlap, reverse=True)
+            remaining_tables.sort(key=_q_overlap, reverse=True)
+        for p in unrep_sections:
             if len(outline) >= _COMPAT_INSPECT_MAX_OUTLINE:
                 break
             if p.passage_id in seen_ids:
                 continue
-            if query is None or p.section_path not in covered_sections:
-                outline.append(_outline_entry(p))
-                seen_ids.add(p.passage_id)
-                covered_sections.add(p.section_path)
-            elif _classify_slice_kind(p.text) == "table":
-                remaining_tables.append(p)
+            outline.append(_outline_entry(p))
+            seen_ids.add(p.passage_id)
         # Second pass: include distinct table continuation chunks sharing an already-covered section_path
         for p in remaining_tables:
             if len(outline) >= _COMPAT_INSPECT_MAX_OUTLINE:
@@ -569,7 +590,7 @@ async def _compat_inspect(engine: FreshFindEngine, body: dict[str, Any]) -> JSON
             "warnings": warnings,
         }
     )
-    return JSONResponse(content=payload)
+    return _json_response(payload)
 
 
 async def _compat_open(engine: FreshFindEngine, body: dict[str, Any]) -> JSONResponse:
@@ -654,7 +675,7 @@ async def _compat_open(engine: FreshFindEngine, body: dict[str, Any]) -> JSONRes
     }
     if payload["related_links"] and _json_byte_len(payload) > _OPEN_MAX_BYTES:
         payload["related_links"] = []
-    return JSONResponse(content=payload)
+    return _json_response(payload)
 
 
 def create_app(engine: FreshFindEngine | None = None) -> FastAPI:

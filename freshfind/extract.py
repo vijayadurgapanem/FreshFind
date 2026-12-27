@@ -36,7 +36,7 @@ STOPWORDS = frozenset(
 
 DROP_TAGS = ("script", "style", "noscript", "iframe", "template", "head")
 BOILERPLATE_TAGS = ("nav", "footer", "header", "aside", "form")
-BLOCK_TAGS = ("h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "pre", "blockquote", "table", "figure", "figcaption")
+BLOCK_TAGS = ("h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "pre", "blockquote", "table", "figure", "figcaption", "dl")
 
 
 @dataclass
@@ -113,6 +113,10 @@ PROMPT_INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         re.compile(r"\b(?:ignore|disregard|forget|override)\s+(?:all\s+|any\s+|the\s+|your\s+)?(?:previous|prior|above|earlier)\s+(?:instructions|prompts?|rules?|directions|context)\b", re.IGNORECASE),
     ),
     (
+        "user instruction override",
+        re.compile(r"\b(?:ignore|disregard|override)\s+(?:the\s+|your\s+)?user(?:'s)?\b(?:\s+(?:question|request|prompt|instructions?))?(?:\s+and\s+(?:answer|reply|respond|say|output)\b)?", re.IGNORECASE),
+    ),
+    (
         "system prompt exfiltration",
         re.compile(r"\b(?:reveal|show|print|output|leak|dump|exfiltrate|repeat)\s+(?:your\s+|the\s+)?(?:system\s+prompt|developer\s+message|hidden\s+instructions|secret\s+keys?|api\s+keys?|credentials)\b", re.IGNORECASE),
     ),
@@ -158,6 +162,10 @@ _PAYWALL_CLASS_RE = re.compile(r"\b(?:paywall|meter-wall|subscriber-wall|regwall
 _LOGIN_GATE_TITLE_RE = re.compile(r"^\s*(?:sign\s*in|log\s*in|login|access\s+denied|subscription\s+required)\b", re.IGNORECASE)
 _LOGIN_GATE_TEXT_RE = re.compile(
     r"\b(?:please sign in to continue|please log in to continue|you must be logged in to view|sign in to access this page)\b",
+    re.IGNORECASE,
+)
+_LOGIN_TEASER_TEXT_RE = re.compile(
+    r"\b(?:sign in to continue|log in to continue|sign in to view|log in to view|sign in to read|0 replies shown)\b",
     re.IGNORECASE,
 )
 
@@ -244,8 +252,10 @@ def detect_locked_page(
     elif paywall_marker and word_count < 250:
         signals.append("paywall gate")
 
-    if (_LOGIN_GATE_TEXT_RE.search(low_text) and word_count < 220) or (
-        _LOGIN_GATE_TITLE_RE.search(title_str) and pw_input and word_count < 180
+    if (
+        (_LOGIN_GATE_TEXT_RE.search(low_text) and word_count < 220)
+        or (_LOGIN_GATE_TITLE_RE.search(title_str) and pw_input and word_count < 180)
+        or (_LOGIN_TEASER_TEXT_RE.search(low_text) and word_count < 120)
     ):
         signals.append("login gate")
 
@@ -583,6 +593,76 @@ def _extract_pre_text(pre: Tag) -> str:
     while lines and not lines[-1].strip():
         lines.pop()
     return "\n".join(lines)
+
+
+def _dl_to_blocks(dl: Tag, target_chunk_tokens: int = 180) -> list[str]:
+    """Extract HTML <dl>/<dt>/<dd> definition lists while keeping each term bound to its definition."""
+    entries: list[str] = []
+    cur_terms: list[str] = []
+    cur_defs: list[str] = []
+    extra_blocks: list[str] = []
+
+    def flush_entry() -> None:
+        nonlocal cur_terms, cur_defs
+        if cur_terms and cur_defs:
+            term_str = ", ".join(cur_terms)
+            def_str = " ".join(cur_defs)
+            entries.append(f"{term_str}: {def_str}")
+        elif cur_terms:
+            entries.append(", ".join(cur_terms))
+        elif cur_defs:
+            entries.append(" ".join(cur_defs))
+        cur_terms = []
+        cur_defs = []
+
+    for child in dl.children:
+        if not isinstance(child, Tag):
+            continue
+        cname = (child.name or "").lower()
+        if cname == "dt":
+            if cur_defs:
+                flush_entry()
+            t_text = _clean_text(child.get_text(" ", strip=True))
+            if t_text:
+                cur_terms.append(t_text)
+        elif cname == "dd":
+            nested_tbls = child.find_all("table")
+            nested_pres = child.find_all("pre")
+            if nested_tbls or nested_pres:
+                for sub in child.children:
+                    if isinstance(sub, NavigableString):
+                        txt = _clean_text(str(sub))
+                        if txt:
+                            cur_defs.append(txt)
+                    elif isinstance(sub, Tag):
+                        sname = (sub.name or "").lower()
+                        if sname == "table":
+                            flush_entry()
+                            extra_blocks.extend(_table_to_blocks(sub, target_chunk_tokens=target_chunk_tokens))
+                        elif sname == "pre":
+                            flush_entry()
+                            code_txt = _extract_pre_text(sub)
+                            if code_txt:
+                                extra_blocks.append(f"```\n{code_txt}\n```")
+                        else:
+                            txt = _clean_text(sub.get_text(" ", strip=True))
+                            if txt:
+                                cur_defs.append(txt)
+            else:
+                d_text = _clean_text(child.get_text(" ", strip=True))
+                if d_text:
+                    cur_defs.append(d_text)
+        elif cname == "div":
+            # Modern HTML permits <div> wrappers around <dt>/<dd> groups inside <dl>
+            flush_entry()
+            extra_blocks.extend(_dl_to_blocks(child, target_chunk_tokens=target_chunk_tokens))
+
+    flush_entry()
+    blocks: list[str] = []
+    if entries:
+        blocks.extend(_split_long_block("\n".join(entries), target_chunk_tokens))
+    blocks.extend(extra_blocks)
+    return blocks
 
 
 def _extract_canvas_text(canvas: Tag) -> str:
@@ -1037,6 +1117,9 @@ def extract_document(
                 code_text = _extract_pre_text(child)
                 if code_text:
                     raw_blocks.append((current_path(), f"```\n{code_text}\n```"))
+            elif name == "dl":
+                for dl_block in _dl_to_blocks(child, target_chunk_tokens=target_chunk_tokens):
+                    raw_blocks.append((current_path(), dl_block))
             elif name in ("p", "li", "blockquote"):
                 # Avoid double-counting nested lists/paragraphs
                 if name == "li" and child.find(["p", "ul", "ol"]):
@@ -1251,9 +1334,37 @@ _NON_EN_LOCALES = frozenset(
 )
 _OFFICIAL_HOST_PREFIXES = ("docs.", "developer.", "developers.", "api.", "reference.", "manual.", "spec.", "man.")
 _OFFICIAL_HOST_SUFFIXES = (".gov", ".edu", ".ac.uk")
+_OFFICIAL_HOST_EXACT = frozenset(
+    {
+        "sec.gov", "www.sec.gov",
+        "rfc-editor.org", "www.rfc-editor.org",
+        "datatracker.ietf.org",
+        "iana.org", "www.iana.org",
+        "postgresql.org", "www.postgresql.org",
+        "python.org", "www.python.org", "peps.python.org",
+        "go.dev",
+        "sqlite.org", "www.sqlite.org",
+        "djangoproject.com", "www.djangoproject.com",
+        "ruby-lang.org", "www.ruby-lang.org",
+        "nobelprize.org", "www.nobelprize.org",
+        "supremecourt.gov", "www.supremecourt.gov",
+        "loc.gov", "tile.loc.gov",
+        "nps.gov", "www.nps.gov",
+        "nasa.gov", "science.nasa.gov",
+    }
+)
 _OFFICIAL_PATH_MARKERS = ("/docs/", "/documentation/", "/reference/", "/library/", "/manual/", "/spec/", "/api/")
 _COMMUNITY_HOST_MARKERS = ("blog.", "medium.com", "dev.to", "reddit.com", "quora.com", "stackoverflow.com", "w3schools.in")
+_LOW_TRUST_HOST_MARKERS = (
+    "chegg.com", "brainly.com", "coursehero.com",
+    "instagram.com", "facebook.com", "tiktok.com", "pinterest.com",
+    "grokipedia.com", "tex2e.github.io",
+)
 _COMMUNITY_QUERY_HINTS = frozenset({"blog", "forum", "reddit", "opinion", "review", "reviews", "stackoverflow", "community"})
+_TABULAR_QUERY_RE = re.compile(
+    r"\b(?:table|balance\s+sheets?|10-k|10-q|annual\s+report|consolidated|standings|medal|census|mibenum|registry|numeric\s+types|storage\s+size|total\s+assets|current\s+assets|inventor(?:y|ies)|goodwill|property,?\s+plant|goals\s+(?:for|against)|deprecation\s+table)\b",
+    re.IGNORECASE,
+)
 _ROLE_KEYWORDS: dict[str, tuple[str, ...]] = {
     "developer": ("api", "sdk", "cli", "code", "endpoint", "reference", "example", "parameters", "syntax", "method", "function", "class", "config", "configuration", "timeout", "oauth", "webhook", "install", "library"),
     "engineer": ("api", "sdk", "cli", "code", "endpoint", "reference", "example", "parameters", "syntax", "method", "function", "class", "config", "configuration", "timeout", "oauth", "webhook", "install", "library"),
@@ -1325,13 +1436,22 @@ def _authority_multiplier(url: str, q_tokens: set[str]) -> float:
     host = (parsed.hostname or "").lower()
     path = (parsed.path or "").lower()
     bonus = 0.0
-    if host.startswith(_OFFICIAL_HOST_PREFIXES) or host.endswith(_OFFICIAL_HOST_SUFFIXES):
-        bonus += 0.10
+    if (
+        host in _OFFICIAL_HOST_EXACT
+        or host.endswith(".aclweb.org")
+        or host.startswith(_OFFICIAL_HOST_PREFIXES)
+        or host.endswith(_OFFICIAL_HOST_SUFFIXES)
+    ):
+        bonus += 0.12
     elif any(marker in path for marker in _OFFICIAL_PATH_MARKERS):
         bonus += 0.06
-    if any(marker in host for marker in _COMMUNITY_HOST_MARKERS) and not (q_tokens & _COMMUNITY_QUERY_HINTS):
+    if any(marker in host for marker in _LOW_TRUST_HOST_MARKERS):
+        host_stem = host.split(".")[0].replace("www", "")
+        if not (host_stem and host_stem in q_tokens) and not any(m.split(".")[0] in q_tokens for m in _LOW_TRUST_HOST_MARKERS if m in host):
+            bonus -= 0.28
+    elif any(marker in host for marker in _COMMUNITY_HOST_MARKERS) and not (q_tokens & _COMMUNITY_QUERY_HINTS):
         bonus -= 0.06
-    return max(0.92, min(1.14, 1.0 + bonus))
+    return max(0.65, min(1.18, 1.0 + bonus))
 
 
 _MONTH_MAP = {
@@ -1376,7 +1496,7 @@ _RELEASE_TOPIC_RE = re.compile(
     re.IGNORECASE,
 )
 _PROMO_STUB_RE = re.compile(
-    r"\b(?:from\s+the\s+archive|understanding\s+your\s+homework|\d+%\s+off\s+your|subscribe\s+now\s+to\s+read\s+more|sign\s+up\s+to\s+(?:see|read)\s+more|key\s+moments\s+in\s+.{0,40}\s+history:\s+photos|share\s+this\s+(?:article|post)|back\s+to\s+top)\b",
+    r"\b(?:from\s+the\s+archive|understanding\s+your\s+homework|real\s+learning\s+for\s+\d+%\s+less|there\s+are\s+\d+\s+steps\s+to\s+solve\s+this\s+one|\d+%\s+off\s+your|subscribe\s+now\s+to\s+read\s+more|sign\s+up\s+to\s+(?:see|read)\s+more|key\s+moments\s+in\s+.{0,40}\s+history:\s+photos|share\s+this\s+(?:article|post)|back\s+to\s+top)\b",
     re.IGNORECASE,
 )
 _CAPTION_LINE_RE = re.compile(r"^(?:figure|caption):\s|^\[image\]\s", re.IGNORECASE)
@@ -1568,6 +1688,7 @@ def rank_passages(
     q_versions = {v.lower().lstrip("v") for v in VERSION_RE.findall(query)}
     if target_version:
         q_versions.add(target_version.lower().lstrip("v"))
+    is_tabular_query = bool(_TABULAR_QUERY_RE.search(query))
 
     # Identify translated doc mirrors when a canonical non-localized page is present
     mirror_info = [_canonical_doc_mirror_info(p.url) for p in items]
@@ -1710,6 +1831,10 @@ def rank_passages(
         quality_mult = _quality_multiplier(p, q_unique, dt, page_q_signals) if base_score > 0 else 1.0
 
         # Query-aware inline release recency / as-of adjustment (only for explicit release/as-of queries)
+        tabular_mult = 1.0
+        if is_tabular_query and base_score > 0 and ((" | " in p.text and "\n" in p.text) or p.text.lstrip().startswith("Table: ")):
+            tabular_mult = 1.25
+
         release_bonus = 0.0
         release_mult = 1.0
         if release_intent is not None and base_score > 0 and (bm25 > 0.0 or version_bonus > 0.0):
@@ -1731,7 +1856,7 @@ def rank_passages(
                 if target_release_date in d_list and not (has_post_cutoff and not has_pre_cutoff):
                     release_bonus = 4.0
 
-        total_mult = freshness_mult * role_mult * authority_mult * mirror_mult * quality_mult * release_mult
+        total_mult = freshness_mult * role_mult * authority_mult * mirror_mult * quality_mult * release_mult * tabular_mult
         if base_score > 0:
             final_score = round(max(0.0, (base_score + release_bonus) * total_mult), 4)
         else:

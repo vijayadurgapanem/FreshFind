@@ -2852,3 +2852,99 @@ async def test_stale_cached_pdf_entry_is_rejected_and_refetched_without_clearing
             assert html_url not in fetch_calls
     finally:
         engine.close()
+
+
+async def test_fetcher_meta_charset_accept_language_and_utf8_truncation(tmp_path):
+    seen_accept_lang: list[str | None] = []
+    # ISO-8859-1 encoded bytes (café) with NO charset in Content-Type header
+    latin1_html = (
+        '<html><head><meta charset="iso-8859-1"><title>Caf\xe9</title></head>'
+        '<body><main><p>Caf\xe9 menu prices updated.</p></main></body></html>'
+    ).encode("iso-8859-1")
+    # UTF-8 Japanese string truncated right in the middle of a 3-byte kanji character
+    utf8_prefix = "<html><head><title>Test</title></head><body><p>".encode("utf-8")
+    utf8_body = utf8_prefix + ("あ" * 10).encode("utf-8")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_accept_lang.append(request.headers.get("accept-language"))
+        if request.url.path == "/latin1":
+            return httpx.Response(200, headers={"Content-Type": "text/html"}, content=latin1_html)
+        if request.url.path == "/utf8-cut":
+            return httpx.Response(200, headers={"Content-Type": "text/html; charset=utf-8"}, content=utf8_body)
+        return httpx.Response(404)
+
+    fetcher_l1 = PageFetcher(allow_private=True, transport=httpx.MockTransport(handler))
+    res_l1 = await fetcher_l1.fetch("https://docs.example.org/latin1")
+    assert "Café" in res_l1.body
+    assert "\ufffd" not in res_l1.body
+    assert seen_accept_lang[0] and "en" in seen_accept_lang[0].lower()
+
+    # Slice right in the middle of a 3-byte UTF-8 sequence (len(utf8_prefix) + 2)
+    fetcher_cut = PageFetcher(
+        allow_private=True,
+        max_bytes=len(utf8_prefix) + 2,
+        transport=httpx.MockTransport(handler),
+    )
+    res_cut = await fetcher_cut.fetch("https://docs.example.org/utf8-cut")
+    assert "\ufffd" not in res_cut.body
+
+    # Compat JSON responses advertise explicit UTF-8 charset
+    engine = FreshFindEngine(db_path=tmp_path / "charset.db", fetcher=fetcher_l1)
+    app = create_app(engine)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            rf = await client.post("/find", json={"contract": "agent-search/1", "query": "Acme", "mode": "corpus"})
+            assert rf.status_code == 200
+            assert "charset=utf-8" in rf.headers.get("content-type", "").lower()
+    finally:
+        engine.close()
+
+
+async def test_compat_inspect_ranks_overflow_slices_by_query_on_huge_docs(tmp_path):
+    from freshfind.main import _COMPAT_INSPECT_MAX_OUTLINE, _INSPECT_MAX_BYTES
+
+    sections = []
+    for i in range(1, 251):
+        if i == 240:
+            sections.append(
+                "<h2>Balance Sheet Goodwill</h2>"
+                "<p>Goodwill as of June 30 2023 was $67,886 million on the consolidated balance sheet.</p>"
+            )
+        else:
+            sections.append(f"<h2>Appendix Item {i}</h2><p>Routine note {i} covering unrelated archive history.</p>")
+    huge_html = f"<html><head><title>Annual Report</title></head><body><main>{''.join(sections)}</main></body></html>"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"Content-Type": "text/html"}, text=huge_html)
+
+    engine = FreshFindEngine(
+        db_path=tmp_path / "huge_overflow.db",
+        fetcher=PageFetcher(allow_private=True, transport=httpx.MockTransport(handler)),
+        page_ttl_seconds=300.0,
+    )
+    app = create_app(engine)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            ri = await client.post(
+                "/inspect",
+                json={
+                    "contract": "agent-search/1",
+                    "url": "https://www.sec.gov/report",
+                    "query": "goodwill consolidated balance sheet June 30 2023",
+                    "mode": "live",
+                },
+            )
+            assert ri.status_code == 200
+            assert len(ri.content) <= _INSPECT_MAX_BYTES
+            outline = ri.json()["outline"]
+            assert len(outline) <= _COMPAT_INSPECT_MAX_OUTLINE
+            target = next((s for s in outline if "Goodwill" in s["title"]), None)
+            assert target is not None
+            ro = await client.post(
+                "/open",
+                json={"contract": "agent-search/1", "url": "https://www.sec.gov/report", "slice_id": target["slice_id"], "mode": "live"},
+            )
+            assert ro.status_code == 200
+            assert "$67,886 million" in ro.json()["content"]
+    finally:
+        engine.close()
